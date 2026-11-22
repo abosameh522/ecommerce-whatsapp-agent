@@ -1,0 +1,21 @@
+# Secrets and local state
+.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+agent_session/
+*_session/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+.e2e/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
