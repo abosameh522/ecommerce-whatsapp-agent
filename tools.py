@@ -4,6 +4,11 @@ Every function carries precise type hints and a docstring: the Gemini SDK reads
 both to build the function-calling schema, so the wording matters. Tools never
 invent data — they always hit the FastAPI backend and return its answer as a
 compact JSON string, including readable error messages for the model.
+
+The endpoint paths below match the spec's Required Tools Catalog. The approved
+starter backend registers the same routes without the trailing slash; FastAPI's
+built-in ``redirect_slashes`` answers with a 307 that ``requests`` follows
+automatically, preserving the HTTP method and body.
 """
 
 from __future__ import annotations
@@ -11,11 +16,57 @@ from __future__ import annotations
 import json
 import os
 from typing import Any
+from urllib.parse import quote
 
 import requests
+from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+
+load_dotenv()
 
 BASE_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 TIMEOUT = float(os.getenv("BACKEND_TIMEOUT", "15"))
+
+
+def _build_session() -> requests.Session:
+    """Create a pooled HTTP session so multi-tool turns reuse TCP connections."""
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    session.headers.update({"Accept": "application/json"})
+    return session
+
+
+_SESSION = _build_session()
+
+
+def _error_detail(response: requests.Response) -> str:
+    """Turn FastAPI/Pydantic errors into one readable string for the model."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.text or f"HTTP {response.status_code} without details"
+
+    detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+    if isinstance(detail, list):
+        errors = []
+        for issue in detail:
+            if not isinstance(issue, dict):
+                errors.append(str(issue))
+                continue
+            location = ".".join(str(part) for part in issue.get("loc", [])[1:])
+            message = issue.get("msg", "Invalid value")
+            errors.append(f"{location}: {message}" if location else message)
+        return "; ".join(errors) or response.text
+    if isinstance(detail, dict | list):
+        return json.dumps(detail, ensure_ascii=False)
+    return str(detail)
+
+
+def _customer_path(customer_name: str) -> str:
+    """URL-encode a customer id for safe use as a single path segment."""
+    return quote(customer_name.strip(), safe="")
 
 
 def _request(method: str, path: str, **kwargs: Any) -> str:
@@ -32,8 +83,12 @@ def _request(method: str, path: str, **kwargs: Any) -> str:
         error or cannot be reached.
     """
     try:
-        response = requests.request(
-            method, f"{BASE_URL}{path}", timeout=TIMEOUT, **kwargs
+        response = _SESSION.request(
+            method,
+            f"{BASE_URL}{path}",
+            timeout=TIMEOUT,
+            headers={"Accept": "application/json"},
+            **kwargs,
         )
     except requests.RequestException as exc:  # network down, DNS, timeout...
         return json.dumps(
@@ -48,12 +103,8 @@ def _request(method: str, path: str, **kwargs: Any) -> str:
             payload = response.text
         return json.dumps({"ok": True, "data": payload}, ensure_ascii=False)
 
-    try:
-        detail = response.json().get("detail", response.text)
-    except ValueError:
-        detail = response.text
     return json.dumps(
-        {"ok": False, "status": response.status_code, "error": detail},
+        {"ok": False, "status": response.status_code, "error": _error_detail(response)},
         ensure_ascii=False,
     )
 
@@ -75,22 +126,29 @@ def search_products(
     category_id: int | None = None,
     in_stock_only: bool = True,
 ) -> str:
-    """Search the catalogue and return matching products with live price and stock.
+    """Search the catalogue by product name and return live price and stock.
+
+    Catalogue names are English: translate Arabic product words before searching
+    (كيبورد → ``keyboard``, ماوس → ``mouse``, سماعات → ``headphones``,
+    شاشة → ``monitor``, سبيكر → ``speaker``).
 
     Args:
-        keyword: Product name or description fragment, in Arabic or English
-            (for example ``"keyboard"`` or ``"كيبورد"``). Leave empty to list
-            everything in a category.
+        keyword: Product name fragment, for example ``"keyboard"`` or
+            ``"gaming mouse"``. Leave empty to list everything in a category.
         category_id: Optional category id obtained from ``list_categories``.
         in_stock_only: When true only products that can be bought right now are
             returned. Set to false only if the customer asks about sold-out items.
 
     Returns:
-        JSON string with a list of products (id, name, price, stock, category).
+        JSON string with a list of products (id, name, description, price,
+        stock, category_id).
     """
-    params: dict[str, Any] = {"in_stock_only": str(in_stock_only).lower()}
+    params: dict[str, Any] = {
+        "in_stock_only": str(in_stock_only).lower(),
+        "limit": 50,
+    }
     if keyword and keyword.strip():
-        params["keyword"] = keyword.strip()
+        params["search"] = keyword.strip()
     if category_id is not None:
         params["category_id"] = category_id
     return _request("GET", "/products/", params=params)
@@ -109,16 +167,18 @@ def get_product_details(product_id: int) -> str:
 
 
 def get_customer_cart(customer_name: str) -> str:
-    """Show the lines, quantities and total of a customer's cart.
+    """Show the lines, quantities and totals of a customer's cart.
 
     Args:
         customer_name: The customer's WhatsApp id, exactly as provided by the
             system prompt (for example ``"201012345678@s.whatsapp.net"``).
 
     Returns:
-        JSON string with ``items``, ``item_count`` and ``subtotal``.
+        JSON string with ``items`` (each line has ``id``, ``product_name``,
+        ``unit_price``, ``quantity``, ``subtotal``), ``total_items`` and
+        ``total_price``.
     """
-    return _request("GET", f"/cart/{customer_name}/")
+    return _request("GET", f"/cart/{_customer_path(customer_name)}/")
 
 
 def add_item_to_cart(customer_name: str, product_id: int, quantity: int = 1) -> str:
@@ -133,7 +193,9 @@ def add_item_to_cart(customer_name: str, product_id: int, quantity: int = 1) -> 
         quantity: Number of units to add (1 or more).
 
     Returns:
-        JSON string with the updated cart, or an error when stock is insufficient.
+        JSON string with the added/merged cart line (``id``, ``product_name``,
+        ``quantity``, ``subtotal``), or an error when stock is insufficient.
+        Call ``get_customer_cart`` afterwards for the full cart and grand total.
     """
     return _request(
         "POST",
@@ -150,11 +212,11 @@ def remove_cart_item(item_id: int) -> str:
     """Remove one line from the cart using its cart line id.
 
     Args:
-        item_id: The ``item_id`` field of a line returned by
-            ``get_customer_cart``. Do not pass a product id here.
+        item_id: The ``id`` field of a line returned by ``get_customer_cart``.
+            Do not pass a product id here.
 
     Returns:
-        JSON string with the updated cart, or an error if the line is missing.
+        JSON string confirming the removal, or an error if the line is missing.
     """
     return _request("DELETE", f"/cart/items/{item_id}/")
 
@@ -166,9 +228,9 @@ def clear_customer_cart(customer_name: str) -> str:
         customer_name: The customer's WhatsApp id.
 
     Returns:
-        JSON string with the now empty cart.
+        JSON string confirming the cart was cleared.
     """
-    return _request("DELETE", f"/cart/{customer_name}/")
+    return _request("DELETE", f"/cart/{_customer_path(customer_name)}/")
 
 
 def checkout_cart(customer_name: str, shipping_address: str) -> str:
@@ -183,17 +245,18 @@ def checkout_cart(customer_name: str, shipping_address: str) -> str:
             (city and area are enough, for example ``"القاهرة - المعادي"``).
 
     Returns:
-        JSON string with the created order (id, total, status, items), or an
-        error when the cart is empty or stock changed.
+        JSON string with the created order (``id``, ``total_price``, ``status``,
+        ``shipping_address``, ``items``), or an error when the cart is empty or
+        stock changed.
     """
-    return _request(
-        "POST",
-        "/orders/checkout/",
-        json={
-            "customer_name": customer_name,
-            "shipping_address": shipping_address,
-        },
-    )
+    payload: dict[str, Any] = {
+        "customer_name": customer_name,
+        "shipping_address": shipping_address,
+    }
+    phone = customer_name.split("@")[0].strip()
+    if phone:
+        payload["customer_phone"] = phone
+    return _request("POST", "/orders/checkout/", json=payload)
 
 
 def track_order(order_id: int) -> str:
@@ -203,20 +266,21 @@ def track_order(order_id: int) -> str:
         order_id: Numeric order id, for example ``104``.
 
     Returns:
-        JSON string with the order under ``data``, or a not-found error.
+        JSON string with the order under ``data`` (``status`` is ``pending``,
+        ``shipped``, ``delivered`` or ``cancelled``), or a not-found error.
     """
     return _request("GET", f"/orders/{order_id}/")
 
 
 def cancel_order(order_id: int) -> str:
-    """Cancel an active order and return its quantities to stock automatically.
+    """Cancel an order and return its reserved quantities to stock automatically.
 
     Args:
         order_id: Numeric order id to cancel.
 
     Returns:
-        JSON string with the cancelled order, or an error when it is already
-        cancelled or already shipped.
+        JSON string with the cancelled order. Cancelling an already-cancelled
+        order is a successful no-op; stock is refunded exactly once.
     """
     return _request("PUT", f"/orders/{order_id}/cancel/")
 

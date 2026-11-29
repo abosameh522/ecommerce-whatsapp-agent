@@ -1,8 +1,13 @@
-"""Idempotent seed script for categories, products and demo data.
+"""Seed script to populate initial categories and products in the database.
+
+This is the approved CodeMZ starter catalogue (3 categories, 7 products),
+including the spec's demo items: *Mechanical Keyboard* 89.99 (stock 12),
+*Wireless Gaming Mouse* 49.99 (stock 25) and a sold-out *Waterproof Bluetooth
+Speaker* for out-of-stock scenarios.
 
 Usage (from the repository root)::
 
-    python -m backend.seed_data           # insert missing rows only
+    python -m backend.seed_data           # skips when data already exists
     python -m backend.seed_data --reset   # wipe and reseed everything
 """
 
@@ -10,147 +15,112 @@ from __future__ import annotations
 
 import argparse
 
-from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import delete
 
 from . import models
-from .database import SessionLocal, init_db
-
-CATEGORIES: list[dict] = [
-    {"name": "Gaming", "description": "Keyboards, mice, headsets and gaming gear"},
-    {"name": "Electronics", "description": "Monitors, speakers and smart devices"},
-    {"name": "Accessories", "description": "Cables, hubs, stands and everyday add-ons"},
-    {"name": "Home", "description": "Desk and home-office essentials"},
-]
-
-# (name, description, price, stock, category)
-PRODUCTS: list[tuple[str, str, float, int, str]] = [
-    (
-        "Mechanical Keyboard",
-        "RGB mechanical keyboard with hot-swappable blue switches and Arabic/English keycaps.",
-        89.99,
-        12,
-        "Gaming",
-    ),
-    (
-        "Wireless Gaming Mouse",
-        "Lightweight 2.4GHz gaming mouse, 16000 DPI sensor and 70-hour battery.",
-        49.99,
-        25,
-        "Gaming",
-    ),
-    (
-        "Gaming Headset",
-        "Over-ear headset with surround sound and noise-cancelling boom microphone.",
-        69.50,
-        8,
-        "Gaming",
-    ),
-    (
-        "27-inch IPS Monitor",
-        "QHD 165Hz IPS monitor with 1ms response time and height-adjustable stand.",
-        329.00,
-        5,
-        "Electronics",
-    ),
-    (
-        "Bluetooth Speaker",
-        "Portable waterproof speaker with 20-hour playtime and deep bass.",
-        59.00,
-        18,
-        "Electronics",
-    ),
-    (
-        "USB-C Hub 7-in-1",
-        "Aluminium hub with HDMI 4K, USB 3.0, SD reader and 100W power delivery.",
-        39.99,
-        30,
-        "Accessories",
-    ),
-    (
-        "Laptop Stand",
-        "Adjustable aluminium stand that raises your laptop to eye level.",
-        34.00,
-        14,
-        "Accessories",
-    ),
-    (
-        "Braided USB-C Cable 2m",
-        "Fast-charging 100W braided cable, 2 metres, reinforced connectors.",
-        12.99,
-        40,
-        "Accessories",
-    ),
-    (
-        "Desk Lamp",
-        "Dimmable LED desk lamp with three colour temperatures and USB charging port.",
-        44.00,
-        0,
-        "Home",
-    ),
-    (
-        "ماوس لاسلكي للألعاب",
-        "ماوس جيمنج لاسلكي خفيف بدقة 16000 نقطة وبطارية تدوم 70 ساعة.",
-        49.99,
-        20,
-        "Gaming",
-    ),
-    (
-        "كيبورد ميكانيكال",
-        "كيبورد ميكانيكال بإضاءة RGB ومفاتيح قابلة للتبديل وحروف عربية وإنجليزية.",
-        89.99,
-        15,
-        "Gaming",
-    ),
-]
+from .database import SessionLocal, engine
 
 
-def seed(reset: bool = False) -> None:
-    """Create tables and insert demo categories and products."""
-    init_db()
-    db: Session = SessionLocal()
+def seed() -> None:
+    """Create tables and insert the starter categories and products once."""
+    models.Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+
+    if db.query(models.Category).count() > 0:
+        print("Database already contains data. Skipping seed.")
+        db.close()
+        return
+
+    print("Seeding initial store categories and products...")
+
+    electronics = models.Category(
+        name="Electronics",
+        description="Laptops, gaming accessories, and smart devices.",
+    )
+    accessories = models.Category(
+        name="Accessories",
+        description="Cables, chargers, and laptop stands.",
+    )
+    audio = models.Category(
+        name="Audio",
+        description="Headphones, earphones, and Bluetooth speakers.",
+    )
+
+    db.add_all([electronics, accessories, audio])
+    db.commit()
+
+    products = [
+        models.Product(
+            name="Mechanical Keyboard",
+            description="RGB mechanical keyboard with blue switches",
+            price=89.99,
+            stock=12,
+            category_id=electronics.id,
+        ),
+        models.Product(
+            name="Wireless Gaming Mouse",
+            description="Ergonomic rechargeable mouse with 16000 DPI",
+            price=49.99,
+            stock=25,
+            category_id=electronics.id,
+        ),
+        models.Product(
+            name="Gaming Monitor 27-inch",
+            description="144Hz IPS gaming monitor QHD",
+            price=279.99,
+            stock=4,
+            category_id=electronics.id,
+        ),
+        models.Product(
+            name="USB-C Fast Charging Cable",
+            description="Braided 2-meter 100W PD charging cable",
+            price=14.99,
+            stock=50,
+            category_id=accessories.id,
+        ),
+        models.Product(
+            name="Aluminum Laptop Stand",
+            description="Foldable ergonomic laptop riser",
+            price=34.99,
+            stock=15,
+            category_id=accessories.id,
+        ),
+        models.Product(
+            name="Noise Cancelling Headphones",
+            description="Over-ear wireless headphones with ANC",
+            price=149.99,
+            stock=8,
+            category_id=audio.id,
+        ),
+        models.Product(
+            name="Waterproof Bluetooth Speaker",
+            description="Portable 20W stereo outdoor speaker",
+            price=59.99,
+            stock=0,
+            category_id=audio.id,
+        ),
+    ]
+
+    db.add_all(products)
+    db.commit()
+    db.close()
+    print("Seeding complete! 3 Categories and 7 Products added.")
+
+
+def reset() -> None:
+    """Delete all orders, carts and catalogue rows (used before demos/tests)."""
+    models.Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
     try:
-        if reset:
-            db.execute(delete(models.OrderItem))
-            db.execute(delete(models.Order))
-            db.execute(delete(models.CartItem))
-            db.execute(delete(models.Product))
-            db.execute(delete(models.Category))
-            db.commit()
-
-        categories: dict[str, models.Category] = {}
-        for data in CATEGORIES:
-            category = db.scalar(
-                select(models.Category).where(models.Category.name == data["name"])
-            )
-            if category is None:
-                category = models.Category(**data)
-                db.add(category)
-            categories[data["name"]] = category
-        db.flush()
-
-        added = 0
-        for name, description, price, stock, category_name in PRODUCTS:
-            exists = db.scalar(
-                select(models.Product).where(models.Product.name == name)
-            )
-            if exists is None:
-                db.add(
-                    models.Product(
-                        name=name,
-                        description=description,
-                        price=price,
-                        stock=stock,
-                        category_id=categories[category_name].id,
-                    )
-                )
-                added += 1
+        db.execute(delete(models.OrderItem))
+        db.execute(delete(models.Order))
+        db.execute(delete(models.CartItem))
+        db.execute(delete(models.Product))
+        db.execute(delete(models.Category))
         db.commit()
-
-        total = db.scalar(select(func.count()).select_from(models.Product))
-        print(f"Seed complete: {added} product(s) added, {total} product(s) in catalogue.")
     finally:
         db.close()
+    print("Database wiped.")
 
 
 def main() -> None:
@@ -162,7 +132,9 @@ def main() -> None:
         help="Delete existing catalogue, carts and orders before seeding.",
     )
     args = parser.parse_args()
-    seed(reset=args.reset)
+    if args.reset:
+        reset()
+    seed()
 
 
 if __name__ == "__main__":

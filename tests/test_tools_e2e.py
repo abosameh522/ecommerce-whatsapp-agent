@@ -123,17 +123,28 @@ def test_full_multi_tool_journey(backend):
     assert _payload(backend.add_item_to_cart(CUSTOMER, keyboard_product["id"], 1))["ok"]
     assert _payload(backend.add_item_to_cart(CUSTOMER, mouse_product["id"], 1))["ok"]
 
+    # Add a third line, then remove it again by its cart-line id.
+    cable = _payload(backend.search_products(keyword="Cable"))["data"][0]
+    added_cable = _payload(backend.add_item_to_cart(CUSTOMER, cable["id"], 2))
+    assert added_cable["ok"]
+    removed = _payload(backend.remove_cart_item(added_cable["data"]["id"]))
+    assert removed["ok"]
+
     cart = _payload(backend.get_customer_cart(CUSTOMER))
     assert cart["ok"]
-    assert cart["data"]["item_count"] == 2
+    assert cart["data"]["total_items"] == 2
+    assert cart["data"]["total_price"] == pytest.approx(
+        round(keyboard_product["price"] + mouse_product["price"], 2)
+    )
 
     order = _payload(
         backend.checkout_cart(CUSTOMER, "القاهرة - المعادي")
     )
     assert order["ok"], order
     order_id = order["data"]["id"]
-    assert order["data"]["status"] == "confirmed"
-    assert order["data"]["total"] == pytest.approx(
+    assert order["data"]["status"] == "pending"
+    assert order["data"]["shipping_address"] == "القاهرة - المعادي"
+    assert order["data"]["total_price"] == pytest.approx(
         round(keyboard_product["price"] + mouse_product["price"], 2)
     )
 

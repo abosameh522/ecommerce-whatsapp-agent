@@ -4,8 +4,10 @@
 *.db-journal
 *.db-wal
 *.db-shm
-agent_session/
-*_session/
+agent_session
+agent_session-*
+*_session
+*_session-*
 __pycache__/
 *.py[cod]
 .pytest_cache/

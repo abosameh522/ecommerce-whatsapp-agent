@@ -1,347 +1,725 @@
-"""FastAPI store backend exposing the ten endpoints consumed by the agent.
+"""FastAPI store backend — the approved CodeMZ starter server.
 
-Run from the repository root::
+Endpoints, request payloads and response shapes are the starter's own contract
+(categories, products, cart, checkout, orders). Run from the repository root::
 
     uvicorn backend.main:app --reload
+
+Capstone additions (documented in README, none of them breaking):
+
+- ``shipping_address`` accepted at checkout and returned with orders;
+- stock deduction uses a conditional UPDATE so concurrent checkouts cannot
+  oversell, and cancellation claims the order atomically (refund exactly once);
+- ``/health`` readiness probe used by the WhatsApp bot before pairing;
+- delete endpoints answer 409 instead of crashing when rows are referenced.
 """
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
-
 from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import text, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from . import models, schemas
-from .database import get_db, init_db
+from .database import engine, get_db
 
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Create the SQLite tables on startup."""
-    init_db()
-    yield
-
+# Create all database tables on startup (starter behaviour).
+models.Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
-    title="E-Commerce Store API",
+    title="E-Commerce Backend API",
     description=(
-        "Starter store server (FastAPI + SQLite) used by the CodeMZ capstone "
-        "WhatsApp AI agent."
+        "A complete and clean e-commerce backend with Categories, Products, "
+        "Cart, and Orders (No Auth). Approved CodeMZ capstone starter server."
     ),
     version="1.0.0",
-    lifespan=lifespan,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
 )
 
 
 # ---------------------------------------------------------------------------
-# Serialization helpers
+# Serialization helpers (starter response shapes)
 # ---------------------------------------------------------------------------
 
 
-def _product_out(product: models.Product) -> schemas.ProductOut:
-    """Convert a product ORM row into the API representation."""
-    return schemas.ProductOut(
-        id=product.id,
+def _cart_item_response(cart_entry: models.CartItem, product: models.Product) -> dict:
+    """Build the starter's single-line cart payload."""
+    return {
+        "id": cart_entry.id,
+        "customer_name": cart_entry.customer_name,
+        "product_id": cart_entry.product_id,
+        "product_name": product.name,
+        "unit_price": product.price,
+        "quantity": cart_entry.quantity,
+        "subtotal": round(product.price * cart_entry.quantity, 2),
+    }
+
+
+def _order_response(order: models.Order) -> dict:
+    """Build the starter's order payload (plus the capstone address field)."""
+    return {
+        "id": order.id,
+        "customer_name": order.customer_name,
+        "customer_phone": order.customer_phone,
+        "shipping_address": order.shipping_address,
+        "total_price": order.total_price,
+        "status": order.status,
+        "items": [
+            {
+                "id": item.id,
+                "product_id": item.product_id,
+                "product_name": item.product_name,
+                "unit_price": item.unit_price,
+                "quantity": item.quantity,
+                "subtotal": round(item.unit_price * item.quantity, 2),
+            }
+            for item in order.items
+        ],
+    }
+
+
+# ============================================================================
+# 1. CATEGORIES ENDPOINTS
+# ============================================================================
+
+
+@app.post(
+    "/categories",
+    response_model=schemas.CategoryResponse,
+    status_code=201,
+    tags=["Categories"],
+)
+def create_category(
+    category: schemas.CategoryCreate, db: Session = Depends(get_db)
+) -> models.Category:
+    """Create a new store category (names must be unique)."""
+    existing = (
+        db.query(models.Category).filter(models.Category.name == category.name).first()
+    )
+    if existing:
+        raise HTTPException(
+            status_code=400, detail="Category with this name already exists"
+        )
+
+    new_category = models.Category(
+        name=category.name, description=category.description
+    )
+    db.add(new_category)
+    db.commit()
+    db.refresh(new_category)
+    return new_category
+
+
+@app.get(
+    "/categories", response_model=list[schemas.CategoryResponse], tags=["Categories"]
+)
+@app.get(
+    "/categories/",
+    response_model=list[schemas.CategoryResponse],
+    include_in_schema=False,
+)
+def get_categories(db: Session = Depends(get_db)) -> list[models.Category]:
+    """Return every store category."""
+    return db.query(models.Category).all()
+
+
+@app.get(
+    "/categories/{category_id}",
+    response_model=schemas.CategoryResponse,
+    tags=["Categories"],
+)
+def get_category_by_id(
+    category_id: int, db: Session = Depends(get_db)
+) -> models.Category:
+    """Return one category by id."""
+    category = (
+        db.query(models.Category).filter(models.Category.id == category_id).first()
+    )
+    if not category:
+        raise HTTPException(status_code=404, detail="Category not found")
+    return category
+
+
+@app.delete("/categories/{category_id}", tags=["Categories"])
+def delete_category(category_id: int, db: Session = Depends(get_db)) -> dict:
+    """Delete a category and its products (blocked when orders reference them)."""
+    category = (
+        db.query(models.Category).filter(models.Category.id == category_id).first()
+    )
+    if not category:
+        raise HTTPException(status_code=404, detail="Category not found")
+
+    db.delete(category)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete category: its products appear in existing orders",
+        ) from exc
+    return {"message": f"Category {category_id} deleted successfully"}
+
+
+# ============================================================================
+# 2. PRODUCTS ENDPOINTS
+# ============================================================================
+
+
+@app.post(
+    "/products",
+    response_model=schemas.ProductResponse,
+    status_code=201,
+    tags=["Products"],
+)
+def create_product(
+    product: schemas.ProductCreate, db: Session = Depends(get_db)
+) -> models.Product:
+    """Add a product to the catalogue under an existing category."""
+    category = (
+        db.query(models.Category)
+        .filter(models.Category.id == product.category_id)
+        .first()
+    )
+    if not category:
+        raise HTTPException(status_code=404, detail="Category not found")
+
+    new_product = models.Product(
         name=product.name,
-        description=product.description or "",
-        price=round(product.price, 2),
+        description=product.description,
+        price=product.price,
         stock=product.stock,
         category_id=product.category_id,
-        category_name=product.category.name if product.category else None,
     )
+    db.add(new_product)
+    db.commit()
+    db.refresh(new_product)
+    return new_product
 
 
-def _cart_out(db: Session, customer_name: str) -> schemas.CartOut:
-    """Build the cart payload (lines + subtotal) for one customer."""
-    rows = db.scalars(
-        select(models.CartItem)
-        .options(selectinload(models.CartItem.product))
-        .where(models.CartItem.customer_name == customer_name)
-        .order_by(models.CartItem.id)
-    ).all()
+@app.get("/products", response_model=list[schemas.ProductResponse], tags=["Products"])
+@app.get(
+    "/products/", response_model=list[schemas.ProductResponse], include_in_schema=False
+)
+def get_products(
+    category_id: int | None = Query(None, description="Filter by category ID"),
+    search: str | None = Query(None, description="Search products by name"),
+    min_price: float | None = Query(None, description="Minimum price filter"),
+    max_price: float | None = Query(None, description="Maximum price filter"),
+    in_stock_only: bool = Query(False, description="Filter only in-stock products"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> list[models.Product]:
+    """Search the catalogue by name, category, price range and availability."""
+    query = db.query(models.Product)
 
-    items = [
-        schemas.CartItemOut(
-            item_id=row.id,
-            product_id=row.product_id,
-            name=row.product.name,
-            unit_price=round(row.product.price, 2),
-            quantity=row.quantity,
-            line_total=round(row.product.price * row.quantity, 2),
-            stock=row.product.stock,
-        )
-        for row in rows
-    ]
-    subtotal = round(sum(item.line_total for item in items), 2)
-    return schemas.CartOut(
-        customer_name=customer_name,
-        items=items,
-        item_count=sum(item.quantity for item in items),
-        subtotal=subtotal,
+    if category_id is not None:
+        query = query.filter(models.Product.category_id == category_id)
+    if search:
+        query = query.filter(models.Product.name.ilike(f"%{search}%"))
+    if min_price is not None:
+        query = query.filter(models.Product.price >= min_price)
+    if max_price is not None:
+        query = query.filter(models.Product.price <= max_price)
+    if in_stock_only:
+        query = query.filter(models.Product.stock > 0)
+
+    return query.offset(skip).limit(limit).all()
+
+
+@app.get(
+    "/products/{product_id}",
+    response_model=schemas.ProductResponse,
+    tags=["Products"],
+)
+@app.get(
+    "/products/{product_id}/",
+    response_model=schemas.ProductResponse,
+    include_in_schema=False,
+)
+def get_product_by_id(
+    product_id: int, db: Session = Depends(get_db)
+) -> models.Product:
+    """Return a single product with price and remaining stock."""
+    product = (
+        db.query(models.Product).filter(models.Product.id == product_id).first()
     )
-
-
-def _order_out(order: models.Order) -> schemas.OrderOut:
-    """Convert an order ORM row into the API representation."""
-    return schemas.OrderOut(
-        id=order.id,
-        customer_name=order.customer_name,
-        shipping_address=order.shipping_address,
-        total=round(order.total, 2),
-        status=order.status,
-        created_at=order.created_at,
-        items=[schemas.OrderItemOut.model_validate(item) for item in order.items],
-    )
-
-
-def _get_product_or_404(db: Session, product_id: int) -> models.Product:
-    """Fetch a product by id or raise a 404 with a clear message."""
-    product = db.get(models.Product, product_id)
-    if product is None:
-        raise HTTPException(status_code=404, detail=f"Product {product_id} not found")
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
     return product
 
 
-def _get_order_or_404(db: Session, order_id: int) -> models.Order:
-    """Fetch an order by id or raise a 404 with a clear message."""
-    order = db.get(models.Order, order_id)
-    if order is None:
-        raise HTTPException(status_code=404, detail=f"Order {order_id} not found")
-    return order
-
-
-# ---------------------------------------------------------------------------
-# 1. Categories
-# ---------------------------------------------------------------------------
-
-
-@app.get("/categories/", response_model=list[schemas.CategoryOut], tags=["catalog"])
-def list_categories(db: Session = Depends(get_db)) -> list[models.Category]:
-    """Return every store category."""
-    return list(db.scalars(select(models.Category).order_by(models.Category.id)))
-
-
-# ---------------------------------------------------------------------------
-# 2 & 3. Products
-# ---------------------------------------------------------------------------
-
-
-@app.get("/products/", response_model=list[schemas.ProductOut], tags=["catalog"])
-def search_products(
-    keyword: str | None = Query(None, description="Match on name or description"),
-    category_id: int | None = Query(None, description="Restrict to a category"),
-    in_stock_only: bool = Query(False, description="Hide out-of-stock products"),
-    db: Session = Depends(get_db),
-) -> list[schemas.ProductOut]:
-    """Search the catalog by keyword, category and availability."""
-    stmt = select(models.Product).options(selectinload(models.Product.category))
-
-    if keyword and keyword.strip():
-        pattern = f"%{keyword.strip()}%"
-        stmt = stmt.where(
-            or_(
-                models.Product.name.ilike(pattern),
-                models.Product.description.ilike(pattern),
-            )
-        )
-    if category_id is not None:
-        stmt = stmt.where(models.Product.category_id == category_id)
-    if in_stock_only:
-        stmt = stmt.where(models.Product.stock > 0)
-
-    products = db.scalars(stmt.order_by(models.Product.id)).all()
-    return [_product_out(product) for product in products]
-
-
-@app.get("/products/{product_id}/", response_model=schemas.ProductOut, tags=["catalog"])
-def get_product_details(
-    product_id: int, db: Session = Depends(get_db)
-) -> schemas.ProductOut:
-    """Return a single product with price and remaining stock."""
-    return _product_out(_get_product_or_404(db, product_id))
-
-
-# ---------------------------------------------------------------------------
-# 4 - 7. Cart
-# ---------------------------------------------------------------------------
-
-
-@app.get("/cart/{customer_name}/", response_model=schemas.CartOut, tags=["cart"])
-def get_customer_cart(
-    customer_name: str, db: Session = Depends(get_db)
-) -> schemas.CartOut:
-    """Return the current cart of one customer."""
-    return _cart_out(db, customer_name)
-
-
-@app.post("/cart/items/", response_model=schemas.CartOut, tags=["cart"])
-def add_item_to_cart(
-    payload: schemas.AddToCartRequest, db: Session = Depends(get_db)
-) -> schemas.CartOut:
-    """Add a quantity of a product to the cart, merging duplicate lines."""
-    product = _get_product_or_404(db, payload.product_id)
-
-    line = db.scalar(
-        select(models.CartItem).where(
-            models.CartItem.customer_name == payload.customer_name,
-            models.CartItem.product_id == payload.product_id,
-        )
+@app.put(
+    "/products/{product_id}",
+    response_model=schemas.ProductResponse,
+    tags=["Products"],
+)
+def update_product(
+    product_id: int, updated: schemas.ProductUpdate, db: Session = Depends(get_db)
+) -> models.Product:
+    """Partially update a catalogue product (price, stock, category, ...)."""
+    product = (
+        db.query(models.Product).filter(models.Product.id == product_id).first()
     )
-    requested = payload.quantity + (line.quantity if line else 0)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
 
-    if product.stock <= 0:
-        raise HTTPException(
-            status_code=409, detail=f"{product.name} is out of stock"
+    if updated.category_id is not None:
+        category = (
+            db.query(models.Category)
+            .filter(models.Category.id == updated.category_id)
+            .first()
         )
-    if requested > product.stock:
+        if not category:
+            raise HTTPException(status_code=404, detail="Category not found")
+        product.category_id = updated.category_id
+
+    if updated.name is not None:
+        product.name = updated.name
+    if updated.description is not None:
+        product.description = updated.description
+    if updated.price is not None:
+        product.price = updated.price
+    if updated.stock is not None:
+        product.stock = updated.stock
+
+    db.commit()
+    db.refresh(product)
+    return product
+
+
+@app.delete("/products/{product_id}", tags=["Products"])
+def delete_product(product_id: int, db: Session = Depends(get_db)) -> dict:
+    """Delete a product (blocked when existing orders reference it)."""
+    product = (
+        db.query(models.Product).filter(models.Product.id == product_id).first()
+    )
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    db.delete(product)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
         raise HTTPException(
             status_code=409,
+            detail="Cannot delete product: it appears in existing orders",
+        ) from exc
+    return {"message": f"Product {product_id} deleted successfully"}
+
+
+# ============================================================================
+# 3. CART ENDPOINTS
+# ============================================================================
+
+
+@app.post(
+    "/cart/items",
+    response_model=schemas.CartItemResponse,
+    status_code=201,
+    tags=["Cart"],
+)
+@app.post(
+    "/cart/items/",
+    response_model=schemas.CartItemResponse,
+    status_code=201,
+    include_in_schema=False,
+)
+def add_item_to_cart(
+    item: schemas.CartItemAdd, db: Session = Depends(get_db)
+) -> dict:
+    """Add a quantity of a product to the cart, merging duplicate lines."""
+    if item.quantity <= 0:
+        raise HTTPException(status_code=400, detail="Quantity must be greater than 0")
+
+    product = (
+        db.query(models.Product).filter(models.Product.id == item.product_id).first()
+    )
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    if product.stock < item.quantity:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Not enough stock available. Current stock: {product.stock}",
+        )
+
+    # Check if item is already in the customer's cart
+    existing_item = (
+        db.query(models.CartItem)
+        .filter(
+            models.CartItem.customer_name == item.customer_name,
+            models.CartItem.product_id == item.product_id,
+        )
+        .first()
+    )
+
+    if existing_item:
+        new_quantity = existing_item.quantity + item.quantity
+        if product.stock < new_quantity:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Cannot add more. Total in cart ({new_quantity}) "
+                    f"exceeds stock ({product.stock})"
+                ),
+            )
+        existing_item.quantity = new_quantity
+        cart_entry = existing_item
+    else:
+        cart_entry = models.CartItem(
+            customer_name=item.customer_name,
+            product_id=item.product_id,
+            quantity=item.quantity,
+        )
+        db.add(cart_entry)
+
+    db.commit()
+    db.refresh(cart_entry)
+    return _cart_item_response(cart_entry, product)
+
+
+@app.get(
+    "/cart/{customer_name}",
+    response_model=schemas.CartSummaryResponse,
+    tags=["Cart"],
+)
+@app.get(
+    "/cart/{customer_name}/",
+    response_model=schemas.CartSummaryResponse,
+    include_in_schema=False,
+)
+def get_customer_cart(customer_name: str, db: Session = Depends(get_db)) -> dict:
+    """Return the current cart of one customer with line and grand totals."""
+    cart_items = (
+        db.query(models.CartItem)
+        .options(joinedload(models.CartItem.product))
+        .filter(models.CartItem.customer_name == customer_name)
+        .all()
+    )
+
+    items_data = []
+    total_price = 0.0
+    total_items = 0
+
+    for item in cart_items:
+        subtotal = round(item.product.price * item.quantity, 2)
+        total_price += subtotal
+        total_items += item.quantity
+        items_data.append(
+            {
+                "id": item.id,
+                "customer_name": item.customer_name,
+                "product_id": item.product_id,
+                "product_name": item.product.name,
+                "unit_price": item.product.price,
+                "quantity": item.quantity,
+                "subtotal": subtotal,
+            }
+        )
+
+    return {
+        "customer_name": customer_name,
+        "items": items_data,
+        "total_items": total_items,
+        "total_price": round(total_price, 2),
+    }
+
+
+@app.put(
+    "/cart/items/{item_id}",
+    response_model=schemas.CartItemResponse,
+    tags=["Cart"],
+)
+def update_cart_item_quantity(
+    item_id: int, updated: schemas.CartItemUpdate, db: Session = Depends(get_db)
+) -> dict:
+    """Set the absolute quantity of one cart line (0 removes the line)."""
+    cart_item = (
+        db.query(models.CartItem).filter(models.CartItem.id == item_id).first()
+    )
+    if not cart_item:
+        raise HTTPException(status_code=404, detail="Cart item not found")
+
+    if updated.quantity <= 0:
+        # If quantity <= 0, remove the item (starter behaviour).
+        db.delete(cart_item)
+        db.commit()
+        raise HTTPException(
+            status_code=200, detail="Item removed from cart because quantity was 0"
+        )
+
+    if cart_item.product.stock < updated.quantity:
+        raise HTTPException(
+            status_code=400,
             detail=(
-                f"Only {product.stock} unit(s) of {product.name} in stock "
-                f"(cart would hold {requested})"
+                f"Requested quantity exceeds available stock "
+                f"({cart_item.product.stock})"
             ),
         )
 
-    if line is None:
-        db.add(
-            models.CartItem(
-                customer_name=payload.customer_name,
-                product_id=product.id,
-                quantity=payload.quantity,
-            )
-        )
-    else:
-        line.quantity = requested
-
+    cart_item.quantity = updated.quantity
     db.commit()
-    return _cart_out(db, payload.customer_name)
+    db.refresh(cart_item)
+    return _cart_item_response(cart_item, cart_item.product)
 
 
-@app.delete("/cart/items/{item_id}/", response_model=schemas.CartOut, tags=["cart"])
-def remove_cart_item(item_id: int, db: Session = Depends(get_db)) -> schemas.CartOut:
+@app.delete("/cart/items/{item_id}", tags=["Cart"])
+@app.delete("/cart/items/{item_id}/", include_in_schema=False)
+def remove_item_from_cart(item_id: int, db: Session = Depends(get_db)) -> dict:
     """Delete one cart line by its line id."""
-    line = db.get(models.CartItem, item_id)
-    if line is None:
-        raise HTTPException(status_code=404, detail=f"Cart item {item_id} not found")
+    cart_item = (
+        db.query(models.CartItem).filter(models.CartItem.id == item_id).first()
+    )
+    if not cart_item:
+        raise HTTPException(status_code=404, detail="Cart item not found")
 
-    customer_name = line.customer_name
-    db.delete(line)
+    db.delete(cart_item)
     db.commit()
-    return _cart_out(db, customer_name)
+    return {"message": "Item removed from cart"}
 
 
-@app.delete("/cart/{customer_name}/", response_model=schemas.CartOut, tags=["cart"])
-def clear_customer_cart(
-    customer_name: str, db: Session = Depends(get_db)
-) -> schemas.CartOut:
+@app.delete("/cart/{customer_name}", tags=["Cart"])
+@app.delete("/cart/{customer_name}/", include_in_schema=False)
+@app.delete("/cart/clear/{customer_name}", tags=["Cart"])
+def clear_customer_cart(customer_name: str, db: Session = Depends(get_db)) -> dict:
     """Remove every line from a customer's cart."""
-    lines = db.scalars(
-        select(models.CartItem).where(models.CartItem.customer_name == customer_name)
-    ).all()
-    for line in lines:
-        db.delete(line)
+    db.query(models.CartItem).filter(
+        models.CartItem.customer_name == customer_name
+    ).delete()
     db.commit()
-    return _cart_out(db, customer_name)
+    return {"message": f"Cart for {customer_name} cleared successfully"}
 
 
-# ---------------------------------------------------------------------------
-# 8 - 10. Orders
-# ---------------------------------------------------------------------------
+# ============================================================================
+# 4. ORDERS & CHECKOUT ENDPOINTS
+# ============================================================================
 
 
-@app.post("/orders/checkout/", response_model=schemas.OrderOut, tags=["orders"])
+@app.post(
+    "/checkout",
+    response_model=schemas.OrderResponse,
+    status_code=201,
+    tags=["Orders"],
+)
+@app.post(
+    "/orders/checkout",
+    response_model=schemas.OrderResponse,
+    status_code=201,
+    tags=["Orders"],
+)
+@app.post(
+    "/orders/checkout/",
+    response_model=schemas.OrderResponse,
+    status_code=201,
+    include_in_schema=False,
+)
 def checkout_cart(
-    payload: schemas.CheckoutRequest, db: Session = Depends(get_db)
-) -> schemas.OrderOut:
-    """Confirm the cart: validate stock, deduct it and create the order."""
-    lines = db.scalars(
-        select(models.CartItem)
-        .options(selectinload(models.CartItem.product))
-        .where(models.CartItem.customer_name == payload.customer_name)
-    ).all()
+    checkout_data: schemas.CheckoutRequest, db: Session = Depends(get_db)
+) -> dict:
+    """Confirm the cart: validate stock, deduct it and create the order.
 
-    if not lines:
+    Stock deduction is a conditional UPDATE (capstone hardening): two customers
+    cannot both buy the final unit based on the same earlier read. Any failure
+    rolls back every stock change made during this checkout.
+    """
+    # 1. Fetch customer's cart items
+    cart_items = (
+        db.query(models.CartItem)
+        .options(joinedload(models.CartItem.product))
+        .filter(models.CartItem.customer_name == checkout_data.customer_name)
+        .all()
+    )
+
+    if not cart_items:
         raise HTTPException(
-            status_code=400, detail="Cart is empty, nothing to check out"
+            status_code=400, detail="Cart is empty. Add items to cart before checkout."
         )
 
-    for line in lines:
-        if line.product.stock < line.quantity:
+    # 2. Check stock for every product in the cart
+    for item in cart_items:
+        if item.product.stock < item.quantity:
             raise HTTPException(
-                status_code=409,
+                status_code=400,
                 detail=(
-                    f"Insufficient stock for {line.product.name}: "
-                    f"requested {line.quantity}, available {line.product.stock}"
+                    f"Cannot checkout: '{item.product.name}' has only "
+                    f"{item.product.stock} items left in stock."
                 ),
             )
 
-    total = round(sum(line.product.price * line.quantity for line in lines), 2)
-    order = models.Order(
-        customer_name=payload.customer_name,
-        shipping_address=payload.shipping_address.strip(),
-        total=total,
-        status="confirmed",
+    # 3. Create the Order
+    total_price = 0.0
+    for item in cart_items:
+        total_price += item.product.price * item.quantity
+
+    address = (checkout_data.shipping_address or "").strip() or None
+    new_order = models.Order(
+        customer_name=checkout_data.customer_name,
+        customer_phone=checkout_data.customer_phone,
+        shipping_address=address,
+        total_price=round(total_price, 2),
+        status="pending",
     )
-    db.add(order)
+    db.add(new_order)
+    db.flush()  # Generate order.id before creating order items
 
-    for line in lines:
-        line.product.stock -= line.quantity
-        order.items.append(
-            models.OrderItem(
-                product_id=line.product_id,
-                product_name=line.product.name,
-                unit_price=round(line.product.price, 2),
-                quantity=line.quantity,
+    # 4. Create OrderItems & deduct stock atomically
+    for item in cart_items:
+        product_name = item.product.name
+        deducted = db.execute(
+            update(models.Product)
+            .where(
+                models.Product.id == item.product_id,
+                models.Product.stock >= item.quantity,
             )
+            .values(stock=models.Product.stock - item.quantity)
         )
-        db.delete(line)
+        if deducted.rowcount != 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot checkout: '{product_name}' stock changed while "
+                    "ordering; please refresh the cart and try again"
+                ),
+            )
+
+        order_item = models.OrderItem(
+            order_id=new_order.id,
+            product_id=item.product_id,
+            product_name=product_name,
+            unit_price=item.product.price,
+            quantity=item.quantity,
+        )
+        db.add(order_item)
+        db.flush()
+
+    # 5. Clear the customer's cart
+    db.query(models.CartItem).filter(
+        models.CartItem.customer_name == checkout_data.customer_name
+    ).delete()
 
     db.commit()
-    db.refresh(order)
-    return _order_out(order)
+    db.refresh(new_order)
+    return _order_response(new_order)
 
 
-@app.get("/orders/{order_id}/", response_model=schemas.OrderOut, tags=["orders"])
-def track_order(order_id: int, db: Session = Depends(get_db)) -> schemas.OrderOut:
+@app.get("/orders", response_model=list[schemas.OrderResponse], tags=["Orders"])
+@app.get(
+    "/orders/", response_model=list[schemas.OrderResponse], include_in_schema=False
+)
+def get_all_orders(db: Session = Depends(get_db)) -> list[dict]:
+    """Return every order with its line items."""
+    orders = db.query(models.Order).options(selectinload(models.Order.items)).all()
+    return [_order_response(order) for order in orders]
+
+
+@app.get(
+    "/orders/{order_id}", response_model=schemas.OrderResponse, tags=["Orders"]
+)
+@app.get(
+    "/orders/{order_id}/",
+    response_model=schemas.OrderResponse,
+    include_in_schema=False,
+)
+def get_order_by_id(order_id: int, db: Session = Depends(get_db)) -> dict:
     """Return the status and contents of one order."""
-    return _order_out(_get_order_or_404(db, order_id))
+    order = (
+        db.query(models.Order)
+        .options(selectinload(models.Order.items))
+        .filter(models.Order.id == order_id)
+        .first()
+    )
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return _order_response(order)
 
 
-@app.put("/orders/{order_id}/cancel/", response_model=schemas.OrderOut, tags=["orders"])
-def cancel_order(order_id: int, db: Session = Depends(get_db)) -> schemas.OrderOut:
-    """Cancel an active order and return its quantities to stock."""
-    order = _get_order_or_404(db, order_id)
+@app.put(
+    "/orders/{order_id}/cancel",
+    response_model=schemas.OrderResponse,
+    tags=["Orders"],
+)
+@app.put(
+    "/orders/{order_id}/cancel/",
+    response_model=schemas.OrderResponse,
+    include_in_schema=False,
+)
+def cancel_order_direct(order_id: int, db: Session = Depends(get_db)) -> dict:
+    """Cancel an order and return its quantities to stock automatically."""
+    return update_order_status(
+        order_id, schemas.OrderStatusUpdate(status="cancelled"), db
+    )
 
-    if order.status == "cancelled":
-        raise HTTPException(status_code=409, detail=f"Order {order_id} is already cancelled")
-    if order.status == "shipped":
-        raise HTTPException(
-            status_code=409, detail=f"Order {order_id} is shipped and cannot be cancelled"
+
+@app.patch(
+    "/orders/{order_id}/status",
+    response_model=schemas.OrderResponse,
+    tags=["Orders"],
+)
+def update_order_status(
+    order_id: int, status_update: schemas.OrderStatusUpdate, db: Session = Depends(get_db)
+) -> dict:
+    """Move an order to a new status; cancelling restores stock exactly once.
+
+    The cancellation claim is an atomic conditional UPDATE (capstone hardening)
+    so concurrent cancel requests refund the reserved quantities a single time.
+    Cancelling an already-cancelled order stays a successful no-op (starter
+    behaviour).
+    """
+    order = (
+        db.query(models.Order)
+        .options(selectinload(models.Order.items))
+        .filter(models.Order.id == order_id)
+        .first()
+    )
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    old_status = order.status
+    new_status = status_update.status.lower()
+
+    # If cancelling an active order, restore stock back to products!
+    if new_status == "cancelled" and old_status != "cancelled":
+        claimed = db.execute(
+            update(models.Order)
+            .where(models.Order.id == order_id, models.Order.status != "cancelled")
+            .values(status="cancelled")
         )
+        if claimed.rowcount == 1:
+            for item in order.items:
+                db.execute(
+                    update(models.Product)
+                    .where(models.Product.id == item.product_id)
+                    .values(stock=models.Product.stock + item.quantity)
+                )
+        # rowcount 0: a concurrent request already cancelled and refunded.
 
-    for item in order.items:
-        product = db.get(models.Product, item.product_id)
-        if product is not None:
-            product.stock += item.quantity
-
-    order.status = "cancelled"
+    if new_status != "cancelled":
+        # Guard the write itself: cancellation can happen after the initial read.
+        changed = db.execute(
+            update(models.Order)
+            .where(models.Order.id == order_id, models.Order.status != "cancelled")
+            .values(status=new_status)
+        )
+        if changed.rowcount != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Cannot reopen a cancelled order")
     db.commit()
     db.refresh(order)
-    return _order_out(order)
+    return _order_response(order)
 
 
-@app.get("/health/", tags=["system"])
-def health() -> dict:
-    """Simple liveness probe used by the terminal simulator."""
-    return {"status": "ok"}
+# ============================================================================
+# 5. SYSTEM (capstone addition)
+# ============================================================================
+
+
+@app.get("/health", tags=["System"])
+@app.get("/health/", include_in_schema=False)
+def health(db: Session = Depends(get_db)) -> dict:
+    """Readiness probe that also verifies the SQLite connection."""
+    db.execute(text("SELECT 1")).scalar_one()
+    return {"status": "ok", "database": "ready"}

@@ -6,7 +6,7 @@ Usage (backend must be running)::
     python simulate_chat.py --message "..."                   # single turn
     python simulate_chat.py --customer 201012345678 --message "..." --show-tools
 
-Commands inside the session: /help, /switch <id>, /reset, /cart, /exit.
+Commands inside the session: /help, /switch <id>, /reset, /cart, /orders, /exit.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import argparse
 import os
 import sys
 import textwrap
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
@@ -70,7 +71,7 @@ def print_banner(customer: str) -> None:
     print(f"{BOLD}│  MZ Assistant — terminal simulator (no phone needed)      │{RESET}")
     print(f"{BOLD}╰──────────────────────────────────────────────────────────╯{RESET}")
     print(f"  Customer id: {CYAN}{customer}{RESET}")
-    print(f"  {DIM}/help  /switch <id>  /reset  /cart  /exit{RESET}")
+    print(f"  {DIM}/help  /switch <id>  /reset  /cart  /orders  /exit{RESET}")
     print(f"  {DIM}Tip: ask for several things at once — «عايز كيبورد وماوس وضيفهم»{RESET}")
     print()
 
@@ -79,7 +80,7 @@ def show_cart(customer: str) -> None:
     """Print the live cart straight from the backend (bypassing the model)."""
     try:
         response = requests.get(
-            f"{_backend_url()}/cart/{customer}/", timeout=5
+            f"{_backend_url()}/cart/{quote(customer, safe='')}/", timeout=5
         )
         payload = response.json()
     except (requests.RequestException, ValueError) as exc:
@@ -94,10 +95,36 @@ def show_cart(customer: str) -> None:
     print(f"{BOLD}Cart for {customer}{RESET}")
     for item in items:
         print(
-            f"  #{item['item_id']}  {item['name']} × {item['quantity']} "
-            f"= {item['line_total']:.2f} ج.م (stock {item['stock']})"
+            f"  #{item['id']}  {item['product_name']} × {item['quantity']} "
+            f"= {item['subtotal']:.2f} ج.م"
         )
-    print(f"  {BOLD}Subtotal: {payload['subtotal']:.2f} ج.م{RESET}")
+    print(
+        f"  {BOLD}Total: {payload['total_price']:.2f} ج.م "
+        f"({payload['total_items']} items){RESET}"
+    )
+
+
+def show_orders(customer: str) -> None:
+    """Print this customer's orders straight from the backend."""
+    try:
+        response = requests.get(f"{_backend_url()}/orders/", timeout=5)
+        orders = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        print(f"{RED}Could not read orders: {exc}{RESET}")
+        return
+
+    mine = [order for order in orders if order.get("customer_name") == customer]
+    if not mine:
+        print(f"{DIM}No orders for {customer}.{RESET}")
+        return
+
+    print(f"{BOLD}Orders for {customer}{RESET}")
+    for order in mine:
+        address = order.get("shipping_address") or "—"
+        print(
+            f"  #{order['id']}  {order['status']:<9} "
+            f"{order['total_price']:.2f} ج.م  → {address}"
+        )
 
 
 def one_shot(agent, customer: str, message: str, show_tools: bool) -> None:
@@ -141,6 +168,7 @@ def interactive(agent, customer: str, show_tools: bool) -> None:
                       /switch <id>  talk as another customer (separate session + cart)
                       /reset        forget the conversation, keep the cart
                       /cart         show the SQLite cart directly
+                      /orders       show this customer's orders directly
                       /exit         leave the simulator
                     """
                 )
@@ -148,6 +176,9 @@ def interactive(agent, customer: str, show_tools: bool) -> None:
             continue
         if message == "/cart":
             show_cart(customer)
+            continue
+        if message == "/orders":
+            show_orders(customer)
             continue
         if message == "/reset":
             agent.reset_session(customer)

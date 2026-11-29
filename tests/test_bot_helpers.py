@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+import requests
 from neonize.proto.Neonize_pb2 import JID
 from neonize.proto.Neonize_pb2 import Message as MessageEv
 
-from bot import _customer_id, _extract_text, handle_message
+from bot import _customer_id, _extract_text, check_backend_ready, handle_message
 
 PHONE = "201000000042"
 
@@ -83,3 +87,20 @@ def test_agent_failure_falls_back_to_apology():
 
     handle_message(_event("hi"), boom, lambda _c, t: sent.append(t))
     assert sent and "عذرًا" in sent[0]
+
+
+def test_backend_preflight_accepts_healthy_service(monkeypatch):
+    response = SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"status": "ok"}
+    )
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+    check_backend_ready("http://127.0.0.1:8000")
+
+
+def test_backend_preflight_explains_how_to_start_backend(monkeypatch):
+    def unavailable(*_args, **_kwargs):
+        raise requests.ConnectionError("refused")
+
+    monkeypatch.setattr(requests, "get", unavailable)
+    with pytest.raises(RuntimeError, match="uvicorn backend.main:app"):
+        check_backend_ready("http://127.0.0.1:8000")

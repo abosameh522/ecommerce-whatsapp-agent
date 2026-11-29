@@ -6,7 +6,7 @@ Run from the repository root, with the FastAPI backend already running::
 
 A QR code is printed in the terminal; scan it with WhatsApp > Linked devices.
 Each phone number gets its own Gemini chat session and its own cart in SQLite.
-Neonize is imported lazily so the rest of the project works without it.
+Slow agent calls run in workers so they cannot block WhatsApp's event receiver.
 """
 
 from __future__ import annotations
@@ -16,8 +16,10 @@ import logging
 import os
 import sys
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
+import requests
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -28,6 +30,7 @@ logging.basicConfig(
 logger = logging.getLogger("whatsapp-bot")
 
 DEFAULT_SESSION = os.getenv("WHATSAPP_SESSION", "agent_session")
+WORKERS = min(16, max(1, int(os.getenv("WHATSAPP_WORKERS", "4"))))
 
 
 def _extract_text(message: Any) -> str:
@@ -86,7 +89,7 @@ def handle_message(
     if source.IsFromMe:
         return
     chat = source.Chat
-    if getattr(chat, "Server", "") != "s.whatsapp.net":
+    if getattr(chat, "Server", "") not in {"s.whatsapp.net", "lid"}:
         return
 
     text = _extract_text(event.Message).strip()
@@ -98,28 +101,60 @@ def handle_message(
     logger.info("Incoming from %s: %s", customer_id, text)
     try:
         answer = generate_reply(customer_id, text)
-    except Exception:  # noqa: BLE001 - one failure must not kill the bot
-        logger.exception("Agent failed for %s", customer_id)
-        answer = "عذرًا، حدث خطأ مؤقت. جرّب تاني بعد لحظات 🙏"
+        send_text(chat, answer)
+    except Exception:  # noqa: BLE001 - a worker failure must not kill the bot
+        logger.exception("Could not handle message from %s", customer_id)
+        try:
+            send_text(chat, "عذرًا، حدث خطأ مؤقت. جرّب تاني بعد لحظات 🙏")
+        except Exception:
+            logger.exception("Could not send the failure notice to %s", customer_id)
+        return
 
-    send_text(chat, answer)
-    logger.info("Reply to %s: %s", customer_id, answer)
+    logger.info("Reply sent to %s", customer_id)
+
+
+def check_backend_ready(service_url: str, timeout: float = 5.0) -> None:
+    """Fail early when the store backend is not reachable or unhealthy."""
+    try:
+        response = requests.get(f"{service_url}/health/", timeout=timeout)
+        response.raise_for_status()
+        healthy = response.json().get("status") == "ok"
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError(
+            f"Store backend is not reachable at {service_url}. "
+            "Run `uvicorn backend.main:app --reload` in another terminal."
+        ) from exc
+    if not healthy:
+        raise RuntimeError(f"Store backend at {service_url} is not healthy.")
+
+
+def _log_worker_result(future: Future[None]) -> None:
+    """Log unexpected worker errors outside Neonize's callback thread."""
+    try:
+        future.result()
+    except Exception:
+        logger.exception("Unhandled WhatsApp worker error")
 
 
 def run_bot(session_name: str = DEFAULT_SESSION) -> None:
-    """Connect to WhatsApp, show the QR code and answer incoming messages."""
+    """Check dependencies, connect to WhatsApp and answer incoming messages."""
     try:
         from neonize.client import NewClient
         from neonize.events import ConnectedEv, MessageEv
-    except ImportError:  # pragma: no cover - depends on optional dependency
-        logger.error("neonize is not installed. Run: pip install -r requirements.txt")
-        sys.exit(1)
+    except ImportError as exc:  # pragma: no cover - optional dependency guard
+        raise RuntimeError(
+            "neonize is not installed. Run: pip install -r requirements.txt"
+        ) from exc
 
     from agent import get_agent
     from tools import BASE_URL
 
     agent = get_agent()
+    check_backend_ready(BASE_URL)
     client = NewClient(session_name)
+    executor = ThreadPoolExecutor(
+        max_workers=WORKERS, thread_name_prefix="whatsapp-agent"
+    )
 
     def send_text(chat: Any, text: str) -> None:
         """Send a text message to a JID (str is accepted by neonize >= 0.12)."""
@@ -128,14 +163,21 @@ def run_bot(session_name: str = DEFAULT_SESSION) -> None:
     @client.event(ConnectedEv)
     def on_connected(_client, _event) -> None:  # noqa: ANN001
         logger.info("WhatsApp connected — device linked and listening.")
-        logger.info("Store backend expected at %s", BASE_URL)
+        logger.info("Store backend healthy at %s", BASE_URL)
 
     @client.event(MessageEv)
     def on_message(_client, event) -> None:  # noqa: ANN001
-        handle_message(event, agent.reply, send_text)
+        # Return immediately: the receiver stays responsive during Gemini calls.
+        future = executor.submit(handle_message, event, agent.reply, send_text)
+        future.add_done_callback(_log_worker_result)
 
-    logger.info("Starting Neonize client; scan the QR code with WhatsApp.")
-    client.connect()
+    logger.info(
+        "Starting Neonize with %s workers; scan the QR code with WhatsApp.", WORKERS
+    )
+    try:
+        client.connect()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=False)
 
 
 def main() -> None:
@@ -144,10 +186,17 @@ def main() -> None:
     parser.add_argument(
         "--session",
         default=DEFAULT_SESSION,
-        help="Neonize credential folder (default: %(default)s)",
+        help="Neonize session database path (default: %(default)s)",
     )
     args = parser.parse_args()
-    run_bot(args.session)
+    try:
+        run_bot(args.session)
+    except (RuntimeError, KeyboardInterrupt) as exc:
+        if isinstance(exc, KeyboardInterrupt):
+            logger.info("Bot stopped.")
+        else:
+            logger.error("%s", exc)
+            sys.exit(1)
 
 
 if __name__ == "__main__":
