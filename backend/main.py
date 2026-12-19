@@ -466,6 +466,23 @@ def add_item_to_cart(
             detail=f"Not enough stock available. Current stock: {product.stock}",
         )
 
+    def _atomic_increment() -> int:
+        return (
+            db.query(models.CartItem)
+            .filter(
+                models.CartItem.customer_name == item.customer_name,
+                models.CartItem.product_id == item.product_id,
+                models.CartItem.quantity + item.quantity <= product.stock,
+            )
+            .update(
+                {
+                    models.CartItem.quantity: models.CartItem.quantity + item.quantity,
+                    models.CartItem.updated_at: models._utcnow(),
+                },
+                synchronize_session=False,
+            )
+        )
+
     existing_item = (
         db.query(models.CartItem)
         .filter(
@@ -476,17 +493,24 @@ def add_item_to_cart(
     )
 
     if existing_item:
-        new_quantity = existing_item.quantity + item.quantity
-        if product.stock < new_quantity:
+        if _atomic_increment() == 0:
+            db.rollback()
+            latest = (
+                db.query(models.CartItem)
+                .filter(
+                    models.CartItem.customer_name == item.customer_name,
+                    models.CartItem.product_id == item.product_id,
+                )
+                .first()
+            )
+            attempted = (latest.quantity if latest else existing_item.quantity) + item.quantity
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"Cannot add more. Total in cart ({new_quantity}) "
+                    f"Cannot add more. Total in cart ({attempted}) "
                     f"exceeds stock ({product.stock})"
                 ),
             )
-        existing_item.quantity = new_quantity
-        cart_entry = existing_item
         db.commit()
     else:
         cart_entry = models.CartItem(
@@ -500,37 +524,38 @@ def add_item_to_cart(
         except IntegrityError:
             # A concurrent request inserted (customer_name, product_id) first.
             db.rollback()
-            product = (
-                db.query(models.Product)
-                .filter(models.Product.id == item.product_id)
-                .first()
-            )
-            cart_entry = (
-                db.query(models.CartItem)
-                .filter(
-                    models.CartItem.customer_name == item.customer_name,
-                    models.CartItem.product_id == item.product_id,
+            if _atomic_increment() == 0:
+                db.rollback()
+                latest = (
+                    db.query(models.CartItem)
+                    .filter(
+                        models.CartItem.customer_name == item.customer_name,
+                        models.CartItem.product_id == item.product_id,
+                    )
+                    .first()
                 )
-                .first()
-            )
-            if not cart_entry or not product:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Cart updated concurrently; please retry",
-                ) from None
-            new_quantity = cart_entry.quantity + item.quantity
-            if product.stock < new_quantity:
+                if not latest:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Cart updated concurrently; please retry",
+                    ) from None
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        f"Cannot add more. Total in cart ({new_quantity}) "
+                        f"Cannot add more. Total in cart ({latest.quantity + item.quantity}) "
                         f"exceeds stock ({product.stock})"
                     ),
                 ) from None
-            cart_entry.quantity = new_quantity
             db.commit()
 
-    db.refresh(cart_entry)
+    cart_entry = (
+        db.query(models.CartItem)
+        .filter(
+            models.CartItem.customer_name == item.customer_name,
+            models.CartItem.product_id == item.product_id,
+        )
+        .first()
+    )
     return _cart_item_response(cart_entry, product)
 
 
