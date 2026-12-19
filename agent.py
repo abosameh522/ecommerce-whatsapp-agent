@@ -1,11 +1,10 @@
-"""Gemini reasoning layer with one isolated chat session per phone number.
+"""Gemini reasoning layer with bounded, isolated chat sessions per phone number.
 
 Automatic function calling lets the model combine as many tool calls as it needs
 in one turn. Per-customer locks keep that shared chat history consistent when
-WhatsApp delivers two messages almost simultaneously. When Google's free tier
-returns 503 (model demand spike) or 429 (per-minute rate limit), the agent backs
-off for the server's ``retryDelay`` and can promote the chat to a fallback model
-while preserving the conversation history.
+WhatsApp delivers two messages almost simultaneously. An LRU + TTL session
+cache prevents unbounded memory growth, and 503/429 resilience backs off or
+promotes chats to a fallback model while preserving conversation history.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 
 from dotenv import load_dotenv
 from google import genai
@@ -37,6 +37,8 @@ FALLBACK_MODELS = [
 MAX_TOOL_CALLS = int(os.getenv("GEMINI_MAX_TOOL_CALLS", "12"))
 MAX_ATTEMPTS = max(1, int(os.getenv("GEMINI_MAX_ATTEMPTS", "4")))
 HTTP_TIMEOUT_MS = int(os.getenv("GEMINI_HTTP_TIMEOUT_MS", "60000"))
+DEFAULT_MAX_SESSIONS = max(1, int(os.getenv("AGENT_MAX_SESSIONS", "500")))
+DEFAULT_SESSION_TTL_SECONDS = float(os.getenv("AGENT_SESSION_TTL_SECONDS", "3600"))
 
 _RETRY_DELAY_RE = re.compile(
     r"(?:retry in|retryDelay['\"]:\s*['\"])\s*(\d+(?:\.\d+)?)s", re.IGNORECASE
@@ -51,8 +53,9 @@ HARD RULES (never break them):
    total or order id unless a tool call in this conversation returned it. If the
    customer asks about anything transactional, call a tool first.
 2. The customer's WhatsApp id is: {customer_id}
-   Pass it verbatim as `customer_name` to every cart, checkout and clear tool.
-   Never invent or shorten it.
+   Pass it verbatim as `customer_name` to every cart, remove_cart_item,
+   checkout, clear, track_order, and cancel_order tool call so customer
+   ownership is enforced at the API layer. Never invent or shorten it.
 3. Never claim an action happened before the tool result confirms it. If a tool
    returns an error, explain it honestly and offer the next step.
 4. Multi-tool turns are expected: when one message contains several wishes
@@ -65,14 +68,16 @@ HARD RULES (never break them):
 6. If the cart is empty at checkout, say so and offer to add items.
 7. If an item is out of stock, say it is unavailable, never invent an
    alternative — but you may offer the closest real item another tool returned.
-8. Only track or cancel an order id previously returned for this customer's chat.
-   If tracking reveals a different customer id, do not reveal its address or items.
+8. Only track or cancel orders belonging to this customer. If the backend
+   returns a 403 ownership error, tell the customer you cannot access another
+   account's order.
 
 CATALOGUE AND API NOTES:
 - Product names in the catalogue are English. Translate Arabic product words to
   English keywords before calling search_products: كيبورد → "keyboard",
   ماوس → "mouse", سماعات → "headphones", شاشة → "monitor", سبيكر → "speaker",
-  شاحن/كابل → "cable", ستاند → "stand". Reply to the customer in their language.
+  شاحن/كابل → "cable", ستاند → "stand", راوتر → "router", هارد/SSD → "ssd".
+  Reply to the customer in their language.
 - Cart results: each line's cart-line id is `items[].id` (use it for
   remove_cart_item); the grand total is `total_price`, unit count `total_items`.
 - Order results: the money total is `total_price`; `status` is "pending"
@@ -94,13 +99,21 @@ STYLE:
 
 
 class Agent:
-    """Stateful Gemini agent holding isolated chats and locks per phone number."""
+    """Stateful Gemini agent holding bounded, isolated chats and locks per phone."""
 
-    def __init__(self, api_key: str | None = None) -> None:
-        """Create the Gemini client with the mandatory v1beta API version.
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        max_sessions: int | None = None,
+        session_ttl_seconds: float | None = None,
+    ) -> None:
+        """Create the Gemini client with the v1beta API version and bounded cache.
 
         Args:
             api_key: Optional key override; defaults to ``GEMINI_API_KEY``.
+            max_sessions: Maximum concurrent chat sessions kept in memory (LRU).
+            session_ttl_seconds: Idle timeout (seconds) after which sessions expire.
 
         Raises:
             RuntimeError: when no API key is configured.
@@ -115,16 +128,33 @@ class Agent:
         self.fallback_models = [
             model for model in FALLBACK_MODELS if model != self.model_name
         ]
+        self.max_sessions = max(
+            1, max_sessions if max_sessions is not None else DEFAULT_MAX_SESSIONS
+        )
+        self.session_ttl_seconds = max(
+            0.0,
+            session_ttl_seconds
+            if session_ttl_seconds is not None
+            else DEFAULT_SESSION_TTL_SECONDS,
+        )
         self.client = genai.Client(
             api_key=resolved_key,
             http_options={"api_version": "v1beta", "timeout": HTTP_TIMEOUT_MS},
         )
-        self.customer_sessions: dict[str, genai.chats.Chat] = {}
+        self.customer_sessions: OrderedDict[str, genai.chats.Chat] = OrderedDict()
+        self._session_last_used: dict[str, float] = {}
         self._customer_locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
 
+        # Lightweight observability counters
+        self._turns_total = 0
+        self._turns_failed = 0
+        self._llm_fallbacks_total = 0
+        self._sessions_evicted_total = 0
+        self._turn_latency_ms_sum = 0.0
+
     # ------------------------------------------------------------------
-    # Session handling
+    # Session handling (LRU + TTL bounded)
     # ------------------------------------------------------------------
 
     def _new_chat(
@@ -149,16 +179,50 @@ class Agent:
             kwargs["history"] = history
         return self.client.chats.create(**kwargs)
 
+    def _evict_key_locked(self, customer_id: str) -> None:
+        """Remove one session and its idle lock while holding ``self._guard``."""
+        if customer_id in self.customer_sessions:
+            self.customer_sessions.pop(customer_id, None)
+            self._sessions_evicted_total += 1
+        self._session_last_used.pop(customer_id, None)
+        lock = self._customer_locks.get(customer_id)
+        if lock is not None and not lock.locked():
+            self._customer_locks.pop(customer_id, None)
+
+    def _evict_expired_locked(self, now: float) -> None:
+        """Purge sessions whose idle time exceeds ``session_ttl_seconds``."""
+        if self.session_ttl_seconds <= 0:
+            return
+        expired = [
+            cid
+            for cid, ts in list(self._session_last_used.items())
+            if (now - ts) > self.session_ttl_seconds
+        ]
+        for cid in expired:
+            self._evict_key_locked(cid)
+
     def session_for(self, customer_id: str) -> genai.chats.Chat:
         """Return or atomically create the chat session for one phone number."""
         if not customer_id or not customer_id.strip():
             raise ValueError("customer_id cannot be empty")
         customer_id = customer_id.strip()
+        now = time.monotonic()
         with self._guard:
-            if customer_id not in self.customer_sessions:
-                self.customer_sessions[customer_id] = self._new_chat(customer_id)
-                logger.info("Started Gemini session for %s", customer_id)
-            return self.customer_sessions[customer_id]
+            self._evict_expired_locked(now)
+            if customer_id in self.customer_sessions:
+                self.customer_sessions.move_to_end(customer_id)
+                self._session_last_used[customer_id] = now
+                return self.customer_sessions[customer_id]
+
+            while len(self.customer_sessions) >= self.max_sessions:
+                oldest_id = next(iter(self.customer_sessions))
+                self._evict_key_locked(oldest_id)
+
+            chat = self._new_chat(customer_id)
+            self.customer_sessions[customer_id] = chat
+            self._session_last_used[customer_id] = now
+            logger.info("Started Gemini session for %s", customer_id)
+            return chat
 
     def _lock_for(self, customer_id: str) -> threading.Lock:
         """Return a stable lock for this customer's conversation."""
@@ -169,11 +233,39 @@ class Agent:
         """Forget one conversation; SQLite cart and order data are untouched."""
         with self._guard:
             self.customer_sessions.pop(customer_id, None)
+            self._session_last_used.pop(customer_id, None)
+            lock = self._customer_locks.get(customer_id)
+            if lock is not None and not lock.locked():
+                self._customer_locks.pop(customer_id, None)
 
     def session_count(self) -> int:
-        """Number of live customer sessions held in memory."""
+        """Number of live (non-expired) customer sessions held in memory."""
+        now = time.monotonic()
         with self._guard:
+            self._evict_expired_locked(now)
             return len(self.customer_sessions)
+
+    def get_metrics(self) -> dict:
+        """Return structured agent and tool-layer telemetry counters."""
+        now = time.monotonic()
+        with self._guard:
+            self._evict_expired_locked(now)
+            avg_turn_ms = (
+                round(self._turn_latency_ms_sum / self._turns_total, 2)
+                if self._turns_total
+                else 0.0
+            )
+            return {
+                "active_sessions": len(self.customer_sessions),
+                "max_sessions": self.max_sessions,
+                "session_ttl_seconds": self.session_ttl_seconds,
+                "sessions_evicted_total": self._sessions_evicted_total,
+                "turns_total": self._turns_total,
+                "turns_failed": self._turns_failed,
+                "llm_fallbacks_total": self._llm_fallbacks_total,
+                "avg_turn_latency_ms": avg_turn_ms,
+                "tools": tools.get_tool_metrics(),
+            }
 
     # ------------------------------------------------------------------
     # Conversation
@@ -218,6 +310,9 @@ class Agent:
             return None
         with self._guard:
             self.customer_sessions[customer_id] = new_chat
+            self.customer_sessions.move_to_end(customer_id)
+            self._session_last_used[customer_id] = time.monotonic()
+            self._llm_fallbacks_total += 1
         logger.info("Switched %s to fallback model %s", customer_id, fallback_model)
         return new_chat
 
@@ -225,11 +320,17 @@ class Agent:
         """Run a turn while holding that customer's exclusive conversation lock."""
         last_error: Exception | None = None
         fallback_index = 0
+        started = time.perf_counter()
         with self._lock_for(customer_id):
             chat = self.session_for(customer_id)
             for attempt in range(MAX_ATTEMPTS):
                 try:
                     result = chat.send_message(message)
+                    elapsed_ms = (time.perf_counter() - started) * 1000.0
+                    with self._guard:
+                        self._turns_total += 1
+                        self._turn_latency_ms_sum += elapsed_ms
+                        self._session_last_used[customer_id] = time.monotonic()
                     text = (result.text or "").strip()
                     if text:
                         return text
@@ -263,6 +364,11 @@ class Agent:
                     else:
                         time.sleep(_retry_delay_seconds(exc, attempt))
 
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        with self._guard:
+            self._turns_total += 1
+            self._turns_failed += 1
+            self._turn_latency_ms_sum += elapsed_ms
         logger.error("Gemini unavailable for %s: %s", customer_id, last_error)
         if _looks_arabic(message):
             return "عذرًا، خدمة المساعد مشغولة الآن. جرّب تبعت رسالتك تاني بعد لحظات 🙏"

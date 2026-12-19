@@ -1,22 +1,31 @@
-"""FastAPI store backend — the approved CodeMZ starter server.
+"""FastAPI transactional store backend for the WhatsApp commerce agent.
 
-Endpoints, request payloads and response shapes are the starter's own contract
-(categories, products, cart, checkout, orders). Run from the repository root::
+Provides CRUD and transactional endpoints for categories, products, per-customer
+carts, idempotent checkout, and order lifecycle management. Run from the
+repository root::
 
     uvicorn backend.main:app --reload
 
-Capstone additions (documented in README, none of them breaking):
-
-- ``shipping_address`` accepted at checkout and returned with orders;
-- stock deduction uses a conditional UPDATE so concurrent checkouts cannot
-  oversell, and cancellation claims the order atomically (refund exactly once);
-- ``/health`` readiness probe used by the WhatsApp bot before pairing;
-- delete endpoints answer 409 instead of crashing when rows are referenced.
+Key transactional guarantees:
+- Stock deduction uses a conditional UPDATE so concurrent checkouts cannot
+  oversell; any failure rolls back every change in the transaction.
+- Checkout supports an ``Idempotency-Key`` header unique per customer so retried
+  requests return the original order without double-decrementing stock.
+- Order cancellation claims the row atomically so stock is refunded once.
+- Cart lines enforce a composite unique constraint on ``(customer_name, product_id)``
+  with race-safe upsert handling.
+- Customer-scoped endpoints accept ``customer_name`` (query) or ``X-Customer-Name``
+  (header) and return HTTP 403 when a caller tries to access another customer's
+  cart line or order.
 """
 
 from __future__ import annotations
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+import threading
+import time
+from collections import defaultdict
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from sqlalchemy import text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
@@ -24,26 +33,132 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from . import models, schemas
 from .database import engine, get_db
 
-# Create all database tables on startup (starter behaviour).
 models.Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
-    title="E-Commerce Backend API",
+    title="E-Commerce Store API",
     description=(
-        "A complete and clean e-commerce backend with Categories, Products, "
-        "Cart, and Orders (No Auth). Approved CodeMZ capstone starter server."
+        "Transactional FastAPI + SQLAlchemy store API with atomic stock locking, "
+        "idempotent checkout, customer-scoped access checks, and telemetry."
     ),
-    version="1.0.0",
+    version="2.0.0",
 )
 
 
 # ---------------------------------------------------------------------------
-# Serialization helpers (starter response shapes)
+# Lightweight in-process telemetry
 # ---------------------------------------------------------------------------
 
 
+class _TelemetryStore:
+    """Thread-safe request, error, and latency counters exposed via /metrics."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._started_at = time.monotonic()
+        self._requests_total = 0
+        self._errors_total = 0
+        self._total_latency_ms = 0.0
+        self._routes: dict[str, dict[str, float]] = defaultdict(
+            lambda: {"count": 0, "errors": 0, "latency_ms_sum": 0.0}
+        )
+
+    def record(self, route_key: str, status_code: int, latency_ms: float) -> None:
+        with self._lock:
+            self._requests_total += 1
+            self._total_latency_ms += latency_ms
+            is_error = status_code >= 400
+            if is_error:
+                self._errors_total += 1
+            bucket = self._routes[route_key]
+            bucket["count"] += 1
+            bucket["latency_ms_sum"] += latency_ms
+            if is_error:
+                bucket["errors"] += 1
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            avg_ms = (
+                round(self._total_latency_ms / self._requests_total, 2)
+                if self._requests_total
+                else 0.0
+            )
+            routes = {
+                key: {
+                    "count": int(stats["count"]),
+                    "errors": int(stats["errors"]),
+                    "avg_latency_ms": round(
+                        stats["latency_ms_sum"] / stats["count"], 2
+                    )
+                    if stats["count"]
+                    else 0.0,
+                }
+                for key, stats in sorted(self._routes.items())
+            }
+            return {
+                "uptime_seconds": round(time.monotonic() - self._started_at, 2),
+                "requests_total": self._requests_total,
+                "errors_total": self._errors_total,
+                "avg_latency_ms": avg_ms,
+                "routes": routes,
+            }
+
+
+_telemetry = _TelemetryStore()
+
+
+@app.middleware("http")
+async def record_request_metrics(request: Request, call_next):
+    """Capture latency and HTTP status counters for every request."""
+    started = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", request.url.path)
+        _telemetry.record(f"{request.method} {route_path}", status_code, elapsed_ms)
+
+
+# ---------------------------------------------------------------------------
+# Ownership & serialization helpers
+# ---------------------------------------------------------------------------
+
+
+def _resolve_customer_scope(
+    customer_query: str | None,
+    customer_header: str | None,
+) -> str | None:
+    """Resolve optional customer scope from query param and X-Customer-Name header."""
+    q_val = customer_query.strip() if customer_query and customer_query.strip() else None
+    h_val = customer_header.strip() if customer_header and customer_header.strip() else None
+    if q_val and h_val and q_val != h_val:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: conflicting customer identity headers",
+        )
+    return h_val or q_val
+
+
+def _assert_customer_owns(
+    owner: str,
+    customer_query: str | None,
+    customer_header: str | None,
+) -> None:
+    """Reject cross-customer access with HTTP 403 when a customer scope is provided."""
+    scoped_customer = _resolve_customer_scope(customer_query, customer_header)
+    if scoped_customer is not None and owner != scoped_customer:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: resource belongs to another customer",
+        )
+
+
 def _cart_item_response(cart_entry: models.CartItem, product: models.Product) -> dict:
-    """Build the starter's single-line cart payload."""
+    """Build a serialized single-line cart payload."""
     return {
         "id": cart_entry.id,
         "customer_name": cart_entry.customer_name,
@@ -52,18 +167,23 @@ def _cart_item_response(cart_entry: models.CartItem, product: models.Product) ->
         "unit_price": product.price,
         "quantity": cart_entry.quantity,
         "subtotal": round(product.price * cart_entry.quantity, 2),
+        "created_at": cart_entry.created_at,
+        "updated_at": cart_entry.updated_at,
     }
 
 
 def _order_response(order: models.Order) -> dict:
-    """Build the starter's order payload (plus the capstone address field)."""
+    """Build a serialized order payload with line snapshots and timestamps."""
     return {
         "id": order.id,
         "customer_name": order.customer_name,
         "customer_phone": order.customer_phone,
         "shipping_address": order.shipping_address,
+        "idempotency_key": order.idempotency_key,
         "total_price": order.total_price,
         "status": order.status,
+        "created_at": order.created_at,
+        "updated_at": order.updated_at,
         "items": [
             {
                 "id": item.id,
@@ -211,7 +331,7 @@ def get_products(
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> list[models.Product]:
-    """Search the catalogue by name, category, price range and availability."""
+    """Search the catalogue by name, category, price range, and availability."""
     query = db.query(models.Product)
 
     if category_id is not None:
@@ -330,7 +450,7 @@ def delete_product(product_id: int, db: Session = Depends(get_db)) -> dict:
 def add_item_to_cart(
     item: schemas.CartItemAdd, db: Session = Depends(get_db)
 ) -> dict:
-    """Add a quantity of a product to the cart, merging duplicate lines."""
+    """Add a quantity of a product to the cart, safely upserting concurrent writes."""
     if item.quantity <= 0:
         raise HTTPException(status_code=400, detail="Quantity must be greater than 0")
 
@@ -346,7 +466,6 @@ def add_item_to_cart(
             detail=f"Not enough stock available. Current stock: {product.stock}",
         )
 
-    # Check if item is already in the customer's cart
     existing_item = (
         db.query(models.CartItem)
         .filter(
@@ -368,6 +487,7 @@ def add_item_to_cart(
             )
         existing_item.quantity = new_quantity
         cart_entry = existing_item
+        db.commit()
     else:
         cart_entry = models.CartItem(
             customer_name=item.customer_name,
@@ -375,8 +495,41 @@ def add_item_to_cart(
             quantity=item.quantity,
         )
         db.add(cart_entry)
+        try:
+            db.commit()
+        except IntegrityError:
+            # A concurrent request inserted (customer_name, product_id) first.
+            db.rollback()
+            product = (
+                db.query(models.Product)
+                .filter(models.Product.id == item.product_id)
+                .first()
+            )
+            cart_entry = (
+                db.query(models.CartItem)
+                .filter(
+                    models.CartItem.customer_name == item.customer_name,
+                    models.CartItem.product_id == item.product_id,
+                )
+                .first()
+            )
+            if not cart_entry or not product:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cart updated concurrently; please retry",
+                ) from None
+            new_quantity = cart_entry.quantity + item.quantity
+            if product.stock < new_quantity:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Cannot add more. Total in cart ({new_quantity}) "
+                        f"exceeds stock ({product.stock})"
+                    ),
+                ) from None
+            cart_entry.quantity = new_quantity
+            db.commit()
 
-    db.commit()
     db.refresh(cart_entry)
     return _cart_item_response(cart_entry, product)
 
@@ -408,17 +561,7 @@ def get_customer_cart(customer_name: str, db: Session = Depends(get_db)) -> dict
         subtotal = round(item.product.price * item.quantity, 2)
         total_price += subtotal
         total_items += item.quantity
-        items_data.append(
-            {
-                "id": item.id,
-                "customer_name": item.customer_name,
-                "product_id": item.product_id,
-                "product_name": item.product.name,
-                "unit_price": item.product.price,
-                "quantity": item.quantity,
-                "subtotal": subtotal,
-            }
-        )
+        items_data.append(_cart_item_response(item, item.product))
 
     return {
         "customer_name": customer_name,
@@ -434,7 +577,13 @@ def get_customer_cart(customer_name: str, db: Session = Depends(get_db)) -> dict
     tags=["Cart"],
 )
 def update_cart_item_quantity(
-    item_id: int, updated: schemas.CartItemUpdate, db: Session = Depends(get_db)
+    item_id: int,
+    updated: schemas.CartItemUpdate,
+    customer_name: str | None = Query(
+        None, description="Optional customer scope for ownership verification"
+    ),
+    x_customer_name: str | None = Header(None, alias="X-Customer-Name"),
+    db: Session = Depends(get_db),
 ) -> dict:
     """Set the absolute quantity of one cart line (0 removes the line)."""
     cart_item = (
@@ -443,8 +592,9 @@ def update_cart_item_quantity(
     if not cart_item:
         raise HTTPException(status_code=404, detail="Cart item not found")
 
+    _assert_customer_owns(cart_item.customer_name, customer_name, x_customer_name)
+
     if updated.quantity <= 0:
-        # If quantity <= 0, remove the item (starter behaviour).
         db.delete(cart_item)
         db.commit()
         raise HTTPException(
@@ -468,13 +618,22 @@ def update_cart_item_quantity(
 
 @app.delete("/cart/items/{item_id}", tags=["Cart"])
 @app.delete("/cart/items/{item_id}/", include_in_schema=False)
-def remove_item_from_cart(item_id: int, db: Session = Depends(get_db)) -> dict:
+def remove_item_from_cart(
+    item_id: int,
+    customer_name: str | None = Query(
+        None, description="Optional customer scope for ownership verification"
+    ),
+    x_customer_name: str | None = Header(None, alias="X-Customer-Name"),
+    db: Session = Depends(get_db),
+) -> dict:
     """Delete one cart line by its line id."""
     cart_item = (
         db.query(models.CartItem).filter(models.CartItem.id == item_id).first()
     )
     if not cart_item:
         raise HTTPException(status_code=404, detail="Cart item not found")
+
+    _assert_customer_owns(cart_item.customer_name, customer_name, x_customer_name)
 
     db.delete(cart_item)
     db.commit()
@@ -517,14 +676,29 @@ def clear_customer_cart(customer_name: str, db: Session = Depends(get_db)) -> di
     include_in_schema=False,
 )
 def checkout_cart(
-    checkout_data: schemas.CheckoutRequest, db: Session = Depends(get_db)
+    checkout_data: schemas.CheckoutRequest,
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    db: Session = Depends(get_db),
 ) -> dict:
-    """Confirm the cart: validate stock, deduct it and create the order.
+    """Confirm the cart: validate stock, deduct it atomically, and create the order.
 
-    Stock deduction is a conditional UPDATE (capstone hardening): two customers
-    cannot both buy the final unit based on the same earlier read. Any failure
-    rolls back every stock change made during this checkout.
+    When an ``Idempotency-Key`` header is provided, retried checkouts for the
+    same customer return the original order without double-decrementing stock.
     """
+    clean_key = (idempotency_key or "").strip() or None
+    if clean_key is not None:
+        existing_order = (
+            db.query(models.Order)
+            .options(selectinload(models.Order.items))
+            .filter(
+                models.Order.customer_name == checkout_data.customer_name,
+                models.Order.idempotency_key == clean_key,
+            )
+            .first()
+        )
+        if existing_order is not None:
+            return _order_response(existing_order)
+
     # 1. Fetch customer's cart items
     cart_items = (
         db.query(models.CartItem)
@@ -550,20 +724,37 @@ def checkout_cart(
             )
 
     # 3. Create the Order
-    total_price = 0.0
-    for item in cart_items:
-        total_price += item.product.price * item.quantity
-
+    total_price = sum(item.product.price * item.quantity for item in cart_items)
     address = (checkout_data.shipping_address or "").strip() or None
     new_order = models.Order(
         customer_name=checkout_data.customer_name,
         customer_phone=checkout_data.customer_phone,
         shipping_address=address,
+        idempotency_key=clean_key,
         total_price=round(total_price, 2),
         status="pending",
     )
     db.add(new_order)
-    db.flush()  # Generate order.id before creating order items
+    try:
+        db.flush()  # Generate order.id and enforce idempotency uniqueness early
+    except IntegrityError:
+        db.rollback()
+        if clean_key is not None:
+            existing_order = (
+                db.query(models.Order)
+                .options(selectinload(models.Order.items))
+                .filter(
+                    models.Order.customer_name == checkout_data.customer_name,
+                    models.Order.idempotency_key == clean_key,
+                )
+                .first()
+            )
+            if existing_order is not None:
+                return _order_response(existing_order)
+        raise HTTPException(
+            status_code=409,
+            detail="Concurrent checkout conflict; please retry",
+        ) from None
 
     # 4. Create OrderItems & deduct stock atomically
     for item in cart_items:
@@ -601,7 +792,27 @@ def checkout_cart(
         models.CartItem.customer_name == checkout_data.customer_name
     ).delete()
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if clean_key is not None:
+            existing_order = (
+                db.query(models.Order)
+                .options(selectinload(models.Order.items))
+                .filter(
+                    models.Order.customer_name == checkout_data.customer_name,
+                    models.Order.idempotency_key == clean_key,
+                )
+                .first()
+            )
+            if existing_order is not None:
+                return _order_response(existing_order)
+        raise HTTPException(
+            status_code=409,
+            detail="Concurrent checkout conflict; please retry",
+        ) from None
+
     db.refresh(new_order)
     return _order_response(new_order)
 
@@ -624,7 +835,14 @@ def get_all_orders(db: Session = Depends(get_db)) -> list[dict]:
     response_model=schemas.OrderResponse,
     include_in_schema=False,
 )
-def get_order_by_id(order_id: int, db: Session = Depends(get_db)) -> dict:
+def get_order_by_id(
+    order_id: int,
+    customer_name: str | None = Query(
+        None, description="Optional customer scope for ownership verification"
+    ),
+    x_customer_name: str | None = Header(None, alias="X-Customer-Name"),
+    db: Session = Depends(get_db),
+) -> dict:
     """Return the status and contents of one order."""
     order = (
         db.query(models.Order)
@@ -634,6 +852,8 @@ def get_order_by_id(order_id: int, db: Session = Depends(get_db)) -> dict:
     )
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+
+    _assert_customer_owns(order.customer_name, customer_name, x_customer_name)
     return _order_response(order)
 
 
@@ -647,10 +867,21 @@ def get_order_by_id(order_id: int, db: Session = Depends(get_db)) -> dict:
     response_model=schemas.OrderResponse,
     include_in_schema=False,
 )
-def cancel_order_direct(order_id: int, db: Session = Depends(get_db)) -> dict:
+def cancel_order_direct(
+    order_id: int,
+    customer_name: str | None = Query(
+        None, description="Optional customer scope for ownership verification"
+    ),
+    x_customer_name: str | None = Header(None, alias="X-Customer-Name"),
+    db: Session = Depends(get_db),
+) -> dict:
     """Cancel an order and return its quantities to stock automatically."""
     return update_order_status(
-        order_id, schemas.OrderStatusUpdate(status="cancelled"), db
+        order_id,
+        schemas.OrderStatusUpdate(status="cancelled"),
+        customer_name=customer_name,
+        x_customer_name=x_customer_name,
+        db=db,
     )
 
 
@@ -660,14 +891,19 @@ def cancel_order_direct(order_id: int, db: Session = Depends(get_db)) -> dict:
     tags=["Orders"],
 )
 def update_order_status(
-    order_id: int, status_update: schemas.OrderStatusUpdate, db: Session = Depends(get_db)
+    order_id: int,
+    status_update: schemas.OrderStatusUpdate,
+    customer_name: str | None = Query(
+        None, description="Optional customer scope for ownership verification"
+    ),
+    x_customer_name: str | None = Header(None, alias="X-Customer-Name"),
+    db: Session = Depends(get_db),
 ) -> dict:
     """Move an order to a new status; cancelling restores stock exactly once.
 
-    The cancellation claim is an atomic conditional UPDATE (capstone hardening)
-    so concurrent cancel requests refund the reserved quantities a single time.
-    Cancelling an already-cancelled order stays a successful no-op (starter
-    behaviour).
+    The cancellation claim uses an atomic conditional UPDATE so concurrent
+    cancel requests refund the reserved quantities a single time. Cancelling an
+    already-cancelled order is an idempotent no-op.
     """
     order = (
         db.query(models.Order)
@@ -678,10 +914,11 @@ def update_order_status(
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
 
+    _assert_customer_owns(order.customer_name, customer_name, x_customer_name)
+
     old_status = order.status
     new_status = status_update.status.lower()
 
-    # If cancelling an active order, restore stock back to products!
     if new_status == "cancelled" and old_status != "cancelled":
         claimed = db.execute(
             update(models.Order)
@@ -695,10 +932,8 @@ def update_order_status(
                     .where(models.Product.id == item.product_id)
                     .values(stock=models.Product.stock + item.quantity)
                 )
-        # rowcount 0: a concurrent request already cancelled and refunded.
 
     if new_status != "cancelled":
-        # Guard the write itself: cancellation can happen after the initial read.
         changed = db.execute(
             update(models.Order)
             .where(models.Order.id == order_id, models.Order.status != "cancelled")
@@ -713,13 +948,27 @@ def update_order_status(
 
 
 # ============================================================================
-# 5. SYSTEM (capstone addition)
+# 5. SYSTEM & OBSERVABILITY
 # ============================================================================
 
 
 @app.get("/health", tags=["System"])
 @app.get("/health/", include_in_schema=False)
 def health(db: Session = Depends(get_db)) -> dict:
-    """Readiness probe that also verifies the SQLite connection."""
+    """Readiness probe that verifies the SQLite connection."""
     db.execute(text("SELECT 1")).scalar_one()
     return {"status": "ok", "database": "ready"}
+
+
+@app.get("/metrics", tags=["System"])
+@app.get("/metrics/", include_in_schema=False)
+def metrics(db: Session = Depends(get_db)) -> dict:
+    """Return lightweight structured API telemetry and database row counts."""
+    snapshot = _telemetry.snapshot()
+    snapshot["database"] = {
+        "categories": db.query(models.Category).count(),
+        "products": db.query(models.Product).count(),
+        "active_cart_items": db.query(models.CartItem).count(),
+        "orders": db.query(models.Order).count(),
+    }
+    return snapshot

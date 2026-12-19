@@ -1,10 +1,8 @@
-"""Database engine, session factory and declarative base for the store backend.
+"""Database engine, session factory, and declarative base for the store backend.
 
-Based on the approved CodeMZ starter ``database.py``. The only additions are:
-
-- ``ECOMMERCE_DATABASE_URL`` override so tests can use a throwaway SQLite file;
-- WAL journal mode, foreign keys and a busy timeout on every connection, so
-  concurrent checkouts wait for the active writer instead of failing.
+Supports ``ECOMMERCE_DATABASE_URL`` overrides for isolated test or containerized
+deployments and configures SQLite WAL mode, foreign keys, and busy timeouts on
+every connection so concurrent checkouts serialize safely instead of failing.
 """
 
 from __future__ import annotations
@@ -22,7 +20,7 @@ DATABASE_URL = os.getenv("ECOMMERCE_DATABASE_URL", f"sqlite:///{DB_PATH}")
 SQLITE_BUSY_TIMEOUT_MS = int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "30000"))
 
 # connect_args={"check_same_thread": False} is required for SQLite in
-# multithreaded FastAPI apps (kept from the starter).
+# multithreaded FastAPI apps.
 engine = create_engine(
     DATABASE_URL,
     connect_args={

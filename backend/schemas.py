@@ -1,12 +1,8 @@
-"""Pydantic request/response schemas for the store API.
-
-These are the approved CodeMZ starter schemas. The only capstone addition is
-the optional ``shipping_address`` field on checkout requests and order
-responses, required by the spec's ``checkout_cart`` tool.
-"""
+"""Pydantic request and response schemas for the transactional store API."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -52,7 +48,7 @@ class ProductUpdate(BaseModel):
 
 
 class ProductResponse(BaseModel):
-    """Product with price, live stock and its category id."""
+    """Product with price, live stock, and its category id."""
 
     id: int
     name: str
@@ -80,7 +76,7 @@ class CartItemUpdate(BaseModel):
 
 
 class CartItemResponse(BaseModel):
-    """A single cart line, enriched with product data and a line subtotal."""
+    """A single cart line, enriched with product data, subtotal, and UTC timestamps."""
 
     id: int
     customer_name: str
@@ -89,6 +85,8 @@ class CartItemResponse(BaseModel):
     unit_price: float
     quantity: int
     subtotal: float
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -104,11 +102,7 @@ class CartSummaryResponse(BaseModel):
 
 # --- Order Schemas ---
 class CheckoutRequest(BaseModel):
-    """Payload used to turn a cart into an order.
-
-    ``shipping_address`` is the capstone extension required by the spec;
-    ``customer_phone`` is the starter's optional phone field.
-    """
+    """Payload used to convert a customer's cart into a confirmed order."""
 
     customer_name: str
     customer_phone: str | None = None
@@ -129,20 +123,23 @@ class OrderItemResponse(BaseModel):
 
 
 class OrderResponse(BaseModel):
-    """Order with status, totals and the purchased lines."""
+    """Order with status, totals, timestamps, and the purchased lines."""
 
     id: int
     customer_name: str
     customer_phone: str | None = None
     shipping_address: str | None = None
+    idempotency_key: str | None = None
     total_price: float
     status: str
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
     items: list[OrderItemResponse]
 
     model_config = ConfigDict(from_attributes=True)
 
 
 class OrderStatusUpdate(BaseModel):
-    """Payload used by the status PATCH endpoint (pending/shipped/...)."""
+    """Payload used by the status PATCH endpoint (pending/shipped/delivered/cancelled)."""
 
     status: Literal["pending", "shipped", "delivered", "cancelled"]

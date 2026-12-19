@@ -1,9 +1,8 @@
-"""Seed script to populate initial categories and products in the database.
+"""Seed script to populate a compact demo catalogue in the database.
 
-This is the approved CodeMZ starter catalogue (3 categories, 7 products),
-including the spec's demo items: *Mechanical Keyboard* 89.99 (stock 12),
-*Wireless Gaming Mouse* 49.99 (stock 25) and a sold-out *Waterproof Bluetooth
-Speaker* for out-of-stock scenarios.
+Seeds 3 categories and 7 products, including core demo items: *Mechanical
+Keyboard* 89.99 (stock 12), *Wireless Gaming Mouse* 49.99 (stock 25), and a
+sold-out *Waterproof Bluetooth Speaker* for out-of-stock scenarios.
 
 Usage (from the repository root)::
 
@@ -22,7 +21,7 @@ from .database import SessionLocal, engine
 
 
 def seed() -> None:
-    """Create tables and insert the starter categories and products once."""
+    """Create tables and insert the demo categories and products once."""
     models.Base.metadata.create_all(bind=engine)
     db = SessionLocal()
 

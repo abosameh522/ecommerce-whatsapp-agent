@@ -117,3 +117,63 @@ def test_checkout_sends_address_and_phone(monkeypatch):
     assert payload["shipping_address"] == "القاهرة - المعادي"
     assert payload["customer_phone"] == "201000000000"
     assert result["ok"] is True
+
+
+def test_customer_scoped_tools_send_ownership_header(monkeypatch):
+    captured = []
+
+    def fake_request(method, url, **kwargs):
+        captured.append((method, url, kwargs))
+        return _response(200, {"id": 1, "status": "cancelled"})
+
+    monkeypatch.setattr(tools._SESSION, "request", fake_request)
+
+    tools.remove_cart_item(7, customer_name="alice@s.whatsapp.net")
+    tools.track_order(10, customer_name="alice@s.whatsapp.net")
+    tools.cancel_order(10, customer_name="alice@s.whatsapp.net")
+
+    assert len(captured) == 3
+    for _method, _url, kwargs in captured:
+        assert kwargs["headers"]["X-Customer-Name"] == "alice@s.whatsapp.net"
+
+
+def test_checkout_forwards_idempotency_key_header(monkeypatch):
+    captured = {}
+
+    def fake_request(method, url, **kwargs):
+        captured.update(method=method, url=url, kwargs=kwargs)
+        return _response(201, {"id": 105, "status": "pending", "total_price": 49.99})
+
+    monkeypatch.setattr(tools._SESSION, "request", fake_request)
+    result = json.loads(
+        tools.checkout_cart(
+            "201000000000@s.whatsapp.net",
+            "Maadi",
+            idempotency_key="order-key-42",
+        )
+    )
+    assert result["ok"] is True
+    assert captured["kwargs"]["headers"]["Idempotency-Key"] == "order-key-42"
+
+
+def test_tool_metrics_track_calls_and_errors(monkeypatch):
+    tools.reset_tool_metrics()
+    monkeypatch.setattr(
+        tools._SESSION,
+        "request",
+        lambda *_args, **_kwargs: _response(200, []),
+    )
+    tools.list_categories()
+
+    monkeypatch.setattr(
+        tools._SESSION,
+        "request",
+        lambda *_args, **_kwargs: _response(404, {"detail": "Order not found"}),
+    )
+    tools.track_order(404)
+
+    metrics = tools.get_tool_metrics()
+    assert metrics["list_categories"]["calls"] == 1
+    assert metrics["list_categories"]["errors"] == 0
+    assert metrics["track_order"]["calls"] == 1
+    assert metrics["track_order"]["errors"] == 1

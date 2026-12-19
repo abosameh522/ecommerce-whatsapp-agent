@@ -1,4 +1,4 @@
-"""Backend contract tests against the approved CodeMZ starter API surface."""
+"""Backend contract and transactional integrity tests for the FastAPI store API."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 
 from backend import models
 from backend.database import Base, SessionLocal, engine
@@ -243,8 +244,7 @@ def test_health_and_spec_trailing_slash_paths(client):
     assert readiness.status_code == 200
     assert readiness.json() == {"status": "ok", "database": "ready"}
 
-    # The spec's tool catalog uses trailing slashes; FastAPI redirects them to
-    # the starter routes and requests/TestClient follow 307 preserving method.
+    # Trailing-slash routes are registered cleanly alongside canonical routes.
     assert client.get("/categories/", follow_redirects=True).status_code == 200
     assert (
         client.post(
@@ -308,7 +308,7 @@ def test_simultaneous_cancellations_restore_stock_once(client):
     with ThreadPoolExecutor(max_workers=3) as pool:
         responses = list(pool.map(cancel_order, range(3)))
 
-    # Starter semantics: every cancel succeeds, but stock is refunded once.
+    # Every cancel succeeds idempotently, and stock is refunded exactly once.
     assert all(response.status_code == 200 for response in responses)
     assert client.get("/products/1").json()["stock"] == 3
 
@@ -406,3 +406,164 @@ def test_admin_crud_and_delete_guard(client):
     # A category with no order history deletes cleanly (cascades its products).
     assert client.delete("/categories/2").status_code == 200
     assert client.get("/products/3").status_code == 404
+
+
+def test_customer_scoped_ownership_enforces_403(client):
+    alice = "alice@s.whatsapp.net"
+    bob = "bob@s.whatsapp.net"
+
+    line_id = _add(client, 1, quantity=1, customer=alice).json()["id"]
+
+    # Bob cannot update or delete Alice's cart line (query or header).
+    assert (
+        client.put(
+            f"/cart/items/{line_id}",
+            json={"quantity": 2},
+            params={"customer_name": bob},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.delete(
+            f"/cart/items/{line_id}",
+            headers={"X-Customer-Name": bob},
+        ).status_code
+        == 403
+    )
+    # Conflicting query and header identities are also rejected.
+    assert (
+        client.put(
+            f"/cart/items/{line_id}",
+            json={"quantity": 2},
+            params={"customer_name": alice},
+            headers={"X-Customer-Name": bob},
+        ).status_code
+        == 403
+    )
+    # Alice can update her own cart line.
+    assert (
+        client.put(
+            f"/cart/items/{line_id}",
+            json={"quantity": 2},
+            headers={"X-Customer-Name": alice},
+        ).status_code
+        == 200
+    )
+
+    order_id = client.post(
+        "/orders/checkout",
+        json={"customer_name": alice, "shipping_address": "Cairo"},
+    ).json()["id"]
+
+    # Bob cannot read or cancel Alice's order.
+    assert (
+        client.get(f"/orders/{order_id}", params={"customer_name": bob}).status_code
+        == 403
+    )
+    assert (
+        client.put(
+            f"/orders/{order_id}/cancel",
+            headers={"X-Customer-Name": bob},
+        ).status_code
+        == 403
+    )
+    # Alice can read and cancel her own order.
+    assert (
+        client.get(
+            f"/orders/{order_id}", headers={"X-Customer-Name": alice}
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            f"/orders/{order_id}/cancel", params={"customer_name": alice}
+        ).status_code
+        == 200
+    )
+
+
+def test_cart_item_unique_constraint_and_concurrent_upsert(client):
+    # Direct duplicate insert violates uq_cart_customer_product at the DB layer.
+    with SessionLocal() as db:
+        db.add(models.CartItem(customer_name="dup", product_id=1, quantity=1))
+        db.commit()
+        db.add(models.CartItem(customer_name="dup", product_id=1, quantity=1))
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+    # Concurrent POST /cart/items calls for the same customer+product merge cleanly.
+    def add_one(_):
+        return _add(client, 2, quantity=1, customer="concurrent-cart")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        responses = list(pool.map(add_one, range(4)))
+
+    assert all(r.status_code == 201 for r in responses)
+    cart = client.get("/cart/concurrent-cart").json()
+    assert len(cart["items"]) == 1
+    assert cart["items"][0]["quantity"] == 4
+
+
+def test_checkout_idempotency_key_prevents_double_deduction(client):
+    _add(client, 2, quantity=2, customer=CUSTOMER)
+
+    first = client.post(
+        "/orders/checkout",
+        json={"customer_name": CUSTOMER, "shipping_address": "Maadi"},
+        headers={"Idempotency-Key": "chk-001"},
+    )
+    assert first.status_code == 201
+    first_order = first.json()
+    assert first_order["idempotency_key"] == "chk-001"
+    assert client.get("/products/2").json()["stock"] == 3
+
+    # Retrying with the exact same Idempotency-Key returns the same order
+    # even though the cart is now empty, and does not deduct stock again.
+    retry = client.post(
+        "/orders/checkout",
+        json={"customer_name": CUSTOMER, "shipping_address": "Maadi"},
+        headers={"Idempotency-Key": "chk-001"},
+    )
+    assert retry.status_code == 201
+    assert retry.json()["id"] == first_order["id"]
+    assert client.get("/products/2").json()["stock"] == 3
+    assert len(client.get("/orders").json()) == 1
+
+    # Another customer can use the same Idempotency-Key independently.
+    _add(client, 2, quantity=1, customer="other@s.whatsapp.net")
+    other = client.post(
+        "/orders/checkout",
+        json={"customer_name": "other@s.whatsapp.net", "shipping_address": "Giza"},
+        headers={"Idempotency-Key": "chk-001"},
+    )
+    assert other.status_code == 201
+    assert other.json()["id"] != first_order["id"]
+    assert client.get("/products/2").json()["stock"] == 2
+
+
+def test_cart_and_order_expose_utc_timestamps(client):
+    added = _add(client, 1, quantity=1).json()
+    assert added["created_at"] is not None
+    assert added["updated_at"] is not None
+
+    order = client.post(
+        "/orders/checkout",
+        json={"customer_name": CUSTOMER, "shipping_address": "Cairo"},
+    ).json()
+    assert order["created_at"] is not None
+    assert order["updated_at"] is not None
+
+
+def test_metrics_endpoint_reports_telemetry(client):
+    client.get("/health")
+    client.get("/products/9999")  # triggers a 404 error count
+
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["requests_total"] >= 2
+    assert payload["errors_total"] >= 1
+    assert payload["avg_latency_ms"] >= 0.0
+    assert payload["database"]["products"] == 3
+    assert "GET /health" in payload["routes"]

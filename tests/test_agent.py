@@ -146,3 +146,45 @@ def test_503_switches_customer_session_to_fallback_model(agent):
     assert created["model"] == "gemini-3.6-flash"
     assert created["history"] == ["prior-turn"]
     assert agent.customer_sessions["customer"] is fallback_chat
+    metrics = agent.get_metrics()
+    assert metrics["llm_fallbacks_total"] == 1
+    assert metrics["turns_total"] == 1
+    assert metrics["turns_failed"] == 0
+
+
+def test_lru_session_eviction_bounds_memory_and_locks():
+    bounded = Agent(api_key="test-key", max_sessions=2, session_ttl_seconds=3600)
+    bounded.client = SimpleNamespace(
+        chats=SimpleNamespace(create=lambda **_kwargs: FakeChat())
+    )
+
+    bounded.session_for("c1")
+    bounded.session_for("c2")
+    # Touch c1 so c2 becomes least-recently-used.
+    bounded.session_for("c1")
+    bounded.session_for("c3")
+
+    assert bounded.session_count() == 2
+    assert "c1" in bounded.customer_sessions
+    assert "c3" in bounded.customer_sessions
+    assert "c2" not in bounded.customer_sessions
+    assert "c2" not in bounded._customer_locks
+    assert bounded.get_metrics()["sessions_evicted_total"] == 1
+
+
+def test_ttl_session_eviction_purges_idle_sessions(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("agent.time.monotonic", lambda: clock[0])
+
+    bounded = Agent(api_key="test-key", max_sessions=10, session_ttl_seconds=30.0)
+    bounded.client = SimpleNamespace(
+        chats=SimpleNamespace(create=lambda **_kwargs: FakeChat())
+    )
+
+    bounded.session_for("stale-customer")
+    assert bounded.session_count() == 1
+
+    clock[0] = 135.0  # 35s elapsed > 30s TTL
+    assert bounded.session_count() == 0
+    assert "stale-customer" not in bounded.customer_sessions
+    assert bounded.get_metrics()["sessions_evicted_total"] == 1

@@ -1,0 +1,33 @@
+services:
+  seed:
+    build: .
+    command: ["python", "-m", "scripts.seed_catalog", "--products", "1200"]
+    environment:
+      ECOMMERCE_DATABASE_URL: sqlite:////data/ecommerce.db
+    volumes:
+      - store_data:/data
+    restart: "no"
+
+  backend:
+    build: .
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ECOMMERCE_DATABASE_URL: sqlite:////data/ecommerce.db
+    volumes:
+      - store_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  store_data:
