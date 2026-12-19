@@ -1,5 +1,10 @@
 # E-Commerce WhatsApp AI Agent
 
+[![CI](https://github.com/abosameh522/ecommerce-whatsapp-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/abosameh522/ecommerce-whatsapp-agent/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688.svg)](https://fastapi.tiangolo.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 An autonomous multi-tool WhatsApp commerce agent backed by a transactional FastAPI + SQLAlchemy store API, customer-scoped ownership enforcement, idempotent checkout, bounded LRU/TTL session isolation, and automatic LLM model failover.
 
 ## Problem Statement
@@ -102,3 +107,7 @@ docker compose up --build
 - **Concurrency & Transactional Integrity:** Verified simultaneous checkouts cannot oversell stock, concurrent cart additions merge cleanly via `uq_cart_customer_product`, `Idempotency-Key` prevents duplicate orders/stock deductions, simultaneous cancellations refund stock once, and cross-customer access returns HTTP `403`.
 - **Automated Tests:** `pytest -v --cov=backend --cov=tools --cov=agent` — **64 passed**, **86% coverage** across `backend`, `tools`, and `agent` (including all WhatsApp ingress helper tests with zero native binary dependency).
 - **Linter:** `ruff check .` — **0 errors**.
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
